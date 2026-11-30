@@ -1,0 +1,89 @@
+:root {
+  --el-font-family: system-ui, sans-serif;
+  font-family: system-ui, sans-serif;
+  color: #1f2937;
+  background: #f5f6f8;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { width: 100%; min-width: 320px; min-height: 100%; margin: 0; }
+body { min-height: 100vh; overflow-x: hidden; background: #f5f6f8; }
+button { font: inherit; border: 0; cursor: pointer; }
+
+.app-shell { min-height: 100vh; }
+.app-main { display: flex; flex-direction: column; min-height: 100vh; }
+
+/* The shell follows the reference layout: fixed header, fixed left rail, fixed footer. */
+.app-header { position: fixed; z-index: 30; top: 0; left: 0; width: 100%; height: 72px; display: flex; align-items: center; padding: 0 20px 0 16px; color: #1f2937; background: #fff; border-bottom: 1px solid #e5e7eb; box-shadow: none; }
+.mobile-menu { display: none; align-items: center; justify-content: center; padding: 0; color: #4b5563; background: transparent; font-size: 28px; }
+.mobile-menu svg { display: block; width: 1em; height: 1em; }
+.mobile-menu:hover { background: #f3f4f6; }
+.system-title { display: flex; align-items: center; min-width: 0; max-width: calc(100% - 120px); height: 40px; overflow: hidden; color: #111; font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif; font-size: 26px; font-weight: 800; font-style: italic; letter-spacing: 0.5px; line-height: 1; text-overflow: ellipsis; white-space: nowrap; }
+.header-page-title { display: none; }
+.header-actions { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+.header-icon, .profile-button { display: inline-flex; align-items: center; color: #4b5563; background: #fff; }
+.header-icon { position: relative; justify-content: center; width: 36px; height: 36px; border-radius: 8px; background: #f3f4f6; }
+.header-icon:hover { background: #e8eaed; }
+.header-icon i { position: absolute; top: 6px; right: 7px; width: 6px; height: 6px; border: 1px solid #f3f4f6; border-radius: 50%; background: #f56c6c; }
+.header-divider { display: none; }
+.profile-button { width: 36px; height: 36px; justify-content: center; border: 1px solid #e5e7eb; border-radius: 50%; background: #fff; box-shadow: none; }
+.profile-button:hover { background: #f7f8fa; }
+.profile-button > svg { display: block; }
+
+.sidebar { position: fixed; z-index: 20; top: 72px; bottom: 48px; left: 0; width: 148px; min-height: 0; display: flex; flex-direction: column; padding: 0; overflow-x: hidden; overflow-y: auto; color: #4b5563; background: #fff; border-right: 1px solid #e5e7eb; transition: width .25s ease; }
+.sidebar.is-collapsed { width: 56px; }
+.brand { display: none; }
+.sidebar-section-label { display: none; }
+.nav-list { display: grid; gap: 4px; padding: 16px 12px; }
+.nav-row { width: 100%; height: 44px; min-height: 44px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-radius: 6px; color: #4b5563; background: transparent; text-align: left; transition: background .18s, color .18s; }
+.nav-row:hover { background: #f7f8fa; }
+.nav-row.is-active { color: #1f2937; background: #e8eaed; }
+.nav-row svg { display: block; width: 18px; height: 18px; flex: 0 0 18px; }
+.nav-row span { min-width: 0; flex: 1; overflow: hidden; font-size: 16px; font-weight: 600; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-bottom { display: none; }
+.sidebar-toggle { display: none; }
+.sidebar.is-collapsed .nav-list { padding: 16px 8px; }
+.sidebar.is-collapsed .nav-row { justify-content: center; padding: 0; }
+.sidebar.is-collapsed .nav-row span { display: none; }
+
+.page-content { min-height: calc(100vh - 120px); margin: 72px 0 48px 148px; padding: 16px; background: #f5f6f8; transition: margin-left .25s ease; }
+.sidebar-collapsed .page-content { margin-left: 56px; }
+.module-page { width: 100%; min-height: calc(100vh - 152px); display: flex; flex-direction: column; padding: 0; border: 0; border-radius: 8px; background: #fff; box-shadow: 0 1px 2px rgba(31, 45, 61, .04); overflow: hidden; }
+.module-heading { display: flex; align-items: center; justify-content: space-between; min-height: 56px; padding: 0 20px; border-bottom: 1px solid #eef0f3; }
+.module-heading > div > span { display: none; }
+.module-heading h1 { margin: 0; color: #1f2937; font-size: 16px; font-weight: 700; letter-spacing: 0; }
+.module-time { color: #2f7cf6; font-size: 13px; font-weight: 600; }
+.module-workspace { display: grid; flex: 1; min-height: 450px; place-items: center; background: #fff; }
+.workspace-placeholder { display: grid; justify-items: center; color: #8494ab; text-align: center; }
+.placeholder-mark { width: 46px; height: 46px; display: grid; place-items: center; margin-bottom: 14px; color: #318fa3; border: 1px solid #cde8ed; border-radius: 12px; background: #eefbfc; font-size: 13px; font-weight: 700; letter-spacing: 1px; }
+.workspace-placeholder strong { color: #7788a1; font-size: 15px; font-weight: 600; }
+.workspace-placeholder p { margin: 8px 0 0; color: #a3afbf; font-size: 11px; }
+.app-footer { position: fixed; z-index: 25; right: 0; bottom: 0; left: 0; height: 48px; display: flex; align-items: center; justify-content: center; color: #98a2b3; border-top: 1px solid #e5e7eb; background: #fff; box-shadow: none; font-size: 13px; font-weight: 500; }
+
+.mobile-nav-overlay { position: fixed; z-index: 50; inset: 0; display: none; background: rgba(19, 36, 54, .3); }
+
+@media (max-width: 1200px) {
+  .page-content { padding-left: 16px; padding-right: 16px; }
+}
+
+@media (max-width: 760px) {
+  .app-header { height: 64px; padding: 0 12px; }
+  .mobile-menu { display: inline-flex; margin-right: 10px; }
+  .system-title { height: 28px; font-size: 18px; }
+  .mobile-menu { font-size: 22px; }
+  .header-actions { gap: 10px; }
+  .sidebar { display: none; }
+  .page-content, .sidebar-collapsed .page-content { min-height: calc(100vh - 112px); margin: 64px 0 48px; padding: 12px; }
+  .module-page { min-height: calc(100vh - 136px); }
+  .module-heading { min-height: 52px; padding: 0 16px; }
+  .module-heading h1 { font-size: 16px; }
+  .module-time { font-size: 12px; }
+  .module-workspace { min-height: 340px; }
+  .app-footer { height: 48px; font-size: 12px; }
+  .mobile-nav-overlay { display: block; }
+  .mobile-nav { position: relative; width: 148px; height: 100%; background: #fff; }
+  .mobile-nav .sidebar { position: absolute; top: 0; bottom: 0; display: flex; width: 148px; height: 100%; min-height: 100%; background: #fff; }
+}
