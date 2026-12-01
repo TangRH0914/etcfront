@@ -1,6 +1,7 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
+import { qualityScoreSummary, qualityScoreDistribution, frequencyOrder } from '@/data/qualityStatisticsOverview'
 import {
   dailyRiskCounts,
   hourlyRiskCounts,
@@ -23,7 +24,7 @@ const pagerLocale = {
 
 const draftRange = ref([...defaultStatRange])
 const appliedRange = ref([...defaultStatRange])
-const activeCallout = ref('')
+const selectedItem = ref('')
 const page = ref(1)
 const pageSize = ref(10)
 const hoverIndex = ref(-1)
@@ -42,6 +43,45 @@ const singleDay = computed(() => {
 const daily = computed(() => (singleDay.value ? hourlyRiskCounts(rows.value, appliedRange.value[0]) : dailyRiskCounts(rows.value)))
 const modules = computed(() => deductionModules(rows.value))
 const deductionCount = computed(() => modules.value.reduce((sum, item) => sum + item.count, 0))
+
+const scoreView = ref('ability')
+const expandedDetails = ref(false)
+const openGroups = ref(new Set(['服务能力']))
+const openItems = ref(new Set(['wording']))
+const detailOpen = ref(false)
+const activeDetail = ref(null)
+const rosePlot = ref(null)
+const roseBoardWidth = ref(460)
+let roseObserver
+
+const summary = computed(() => qualityScoreSummary(rows.value))
+const distribution = computed(() => qualityScoreDistribution(rows.value))
+const ruleTree = computed(() => frequencyOrder(summary.value.groups).map((group) => ({
+  ...group,
+  items: frequencyOrder(group.items),
+})))
+const selectedItemName = computed(() => summary.value.groups.flatMap((group) => group.items)
+  .find((item) => item.id === selectedItem.value)?.name || '')
+const topItemNames = computed(() => summary.value.topItems.map((item) => item.name).join('、'))
+
+function percentage(value, total) {
+  return total ? (value / total * 100).toFixed(1) : '0.0'
+}
+
+onMounted(() => {
+  if (!rosePlot.value) return
+  const measure = () => {
+    if (rosePlot.value) roseBoardWidth.value = Math.max(300, Math.round(rosePlot.value.clientWidth))
+  }
+  measure()
+  if (typeof ResizeObserver !== 'undefined') {
+    roseObserver = new ResizeObserver(measure)
+    roseObserver.observe(rosePlot.value)
+  }
+})
+onBeforeUnmount(() => roseObserver?.disconnect())
+watch(pageSize, () => { page.value = 1 })
+
 
 const riskSeries = [
   { key: 'general', name: '一般问题', color: '#2f7cf6' },
@@ -131,156 +171,59 @@ function pieSlice(cx, cy, radius, start, end) {
   return `M ${cx} ${cy} L ${x1} ${y1} A ${radius} ${radius} 0 ${large} 1 ${x2} ${y2} Z`
 }
 
-function staggerElbows(callouts, cx, radius) {
-  const steps = [18, 42, 28, 50]
-  const sides = { left: [], right: [] }
-  callouts.forEach((item) => {
-    if (item.ruleId) sides[item.side].push(item)
-  })
-  Object.values(sides).forEach((list) => {
-    if (list.length < 2) return
-    list.sort((left, right) => left.y - right.y)
-    list.forEach((item, index) => {
-      const outward = steps[index % steps.length]
-      item.sideX = item.side === 'right' ? cx + radius + outward : cx - radius - outward
-    })
-  })
-}
-
-function spreadCallouts(callouts, height, expanded) {
-  const top = 24
-  const bottom = height - 26
-  const gap = 40
-  const sides = { left: [], right: [] }
-  callouts.forEach((item) => sides[item.side].push(item))
-  Object.values(sides).forEach((list) => {
-    list.sort((left, right) => left.y - right.y)
-    if (!list.length) return
-    if (expanded && list.length > 2) {
-      const step = (bottom - top) / (list.length - 1)
-      list.forEach((item, index) => { item.y = top + index * step })
-      return
-    }
-    list.forEach((item, index) => {
-      if (index > 0 && item.y < list[index - 1].y + gap) item.y = list[index - 1].y + gap
-    })
-    const overflow = list[list.length - 1].y - bottom
-    if (overflow > 0) list.forEach((item) => { item.y -= overflow })
-    const room = bottom - list[list.length - 1].y
-    const underflow = top - list[0].y
-    if (underflow > 0 && room > 0) list.forEach((item) => { item.y += Math.min(underflow, room) })
-    if (list[0].y < top || list[list.length - 1].y > bottom) {
-      const step = list.length > 1 ? (bottom - top) / (list.length - 1) : 0
-      list.forEach((item, index) => { item.y = top + index * step })
-    }
-  })
-}
 
 const pieModel = computed(() => {
   const slots = modules.value.flatMap((module) => module.items
     .filter((item) => item.count)
     .map((item) => ({ ...item, module: module.name, moduleColor: module.color, moduleCount: module.count })))
-  const openName = activeCallout.value
-  const radius = 108
-  const board = {
-    width: 560,
-    height: 250,
-    radius,
-  }
-  board.cx = board.width / 2
-  board.cy = board.height / 2
+  const width = roseBoardWidth.value
+  const height = 272
+  const radius = Math.min(108, width * 0.215)
+  const board = { width, height, radius, cx: width / 2, cy: height / 2 }
   if (!slots.length) return { board, groups: [], petals: [], callouts: [] }
   const maxCount = Math.max(...slots.map((item) => item.count))
   const { cx, cy } = board
-  const sweep = (Math.PI * 2) / slots.length
-  let angle = -Math.PI / 2
+  const sweep = Math.PI * 2 / slots.length
   const groups = []
   const petals = []
+  let angle = -Math.PI / 2
   slots.forEach((item) => {
     const start = angle
     const end = angle + sweep
     const current = groups[groups.length - 1]
     if (!current || current.name !== item.module) {
-      groups.push({
-        name: item.module,
-        color: item.moduleColor,
-        count: item.moduleCount,
-        start,
-        end,
-      })
-    } else {
-      current.end = end
-    }
-    const petalRadius = Math.max(12, (item.count / maxCount) * radius)
-    const mid = (start + end) / 2
-    petals.push({
-      key: item.id,
-      name: item.name,
-      module: item.module,
-      color: item.color,
-      count: item.count,
-      petalRadius,
-      mid,
-      d: pieSlice(cx, cy, petalRadius, start, end),
-    })
+      groups.push({ name: item.module, color: item.moduleColor, count: item.moduleCount, start, end })
+    } else current.end = end
+    const petalRadius = Math.max(8, item.count / maxCount * radius)
+    petals.push({ ...item, key: item.id, d: pieSlice(cx, cy, petalRadius, start, end) })
     angle = end
   })
-  const percentOf = (count) => (deductionCount.value ? Math.round((count / deductionCount.value) * 100) : 0)
-  const toCallout = ({ name, module, color, count, mid, reach, ruleId = '' }) => {
+  const callouts = groups.map((group) => {
+    const mid = (group.start + group.end) / 2
     const cos = Math.cos(mid)
     const sin = Math.sin(mid)
-    const side = cos >= 0 ? 'right' : 'left'
+    const side = cos >= 0 ? 1 : -1
+    const rimX = cx + cos * radius
+    const rimY = cy + sin * radius
+    const jointX = cx + cos * (radius + 12)
+    const jointY = cy + sin * (radius + 12)
+    const sideX = cx + side * (radius + 15)
+    const endX = sideX + side * 8
+    const y = Math.max(24, Math.min(height - 28, cy + sin * (radius + 24)))
     return {
-      key: `${module}-${name}`,
-      name,
-      module,
-      color,
-      count,
-      percent: percentOf(count),
-      ruleId,
-      side,
-      anchor: side === 'right' ? 'start' : 'end',
-      y: cy + sin * (radius + 16),
-      rimX: cx + cos * reach,
-      rimY: cy + sin * reach,
-      jointX: cx + cos * (radius + 16),
-      jointY: cy + sin * (radius + 16),
-      sideX: side === 'right' ? cx + radius + 24 : cx - radius - 24,
+      key: group.name,
+      name: group.name,
+      color: group.color,
+      count: group.count,
+      percent: deductionCount.value ? Math.round(group.count / deductionCount.value * 100) : 0,
+      anchor: side > 0 ? 'start' : 'end',
+      rimX, rimY, y,
+      textX: endX + side * 5,
+      points: [[rimX, rimY], [jointX, jointY], [sideX, jointY], [sideX, y], [endX, y]]
+        .map((point) => point.join(',')).join(' '),
     }
-  }
-  const callouts = [
-    ...groups
-      .filter((group) => group.name !== openName)
-      .map((group) => toCallout({
-        name: group.name,
-        module: group.name,
-        color: group.color,
-        count: group.count,
-        mid: (group.start + group.end) / 2,
-        reach: radius,
-      })),
-    ...petals
-      .filter((petal) => petal.module === openName)
-      .map((petal) => toCallout({
-        name: petal.name,
-        module: petal.module,
-        color: petal.color,
-        count: petal.count,
-        mid: petal.mid,
-        reach: petal.petalRadius,
-        ruleId: petal.key,
-      })),
-  ]
-  spreadCallouts(callouts, board.height, Boolean(openName))
-  staggerElbows(callouts, cx, radius)
-  callouts.forEach((item) => {
-    const endX = item.side === 'right' ? item.sideX + 12 : item.sideX - 12
-    item.textX = item.side === 'right' ? endX + 6 : endX - 6
-    item.points = `${item.rimX},${item.rimY} ${item.jointX},${item.jointY} ${item.sideX},${item.jointY} ${item.sideX},${item.y} ${endX},${item.y}`
   })
-  groups.forEach((group) => {
-    group.d = pieSlice(cx, cy, radius, group.start, group.end)
-  })
+  groups.forEach((group) => { group.d = pieSlice(cx, cy, radius, group.start, group.end) })
   return { board, groups, petals, callouts }
 })
 
@@ -288,7 +231,7 @@ const riskRank = { 严重问题: 0, 一般问题: 1, 正常: 2 }
 
 const visibleRows = computed(() => {
   return rows.value
-    .filter((row) => row.risk !== '正常')
+    .filter((row) => row.risk !== '正常' && (!selectedItem.value || row.hits.some((hit) => hit.id === selectedItem.value)))
     .sort((left, right) => (riskRank[left.risk] ?? 9) - (riskRank[right.risk] ?? 9) || right.recordedAt.localeCompare(left.recordedAt))
 })
 
@@ -341,14 +284,16 @@ function applyShortcut(item) {
 function applySearch() {
   const range = draftRange.value
   appliedRange.value = Array.isArray(range) && range.length === 2 ? [...range] : []
-  activeCallout.value = ''
+  selectedItem.value = ''
+  hoverIndex.value = -1
   page.value = 1
 }
 
 function resetSearch() {
   draftRange.value = [...defaultStatRange]
   appliedRange.value = [...defaultStatRange]
-  activeCallout.value = ''
+  selectedItem.value = ''
+  hoverIndex.value = -1
   page.value = 1
 }
 
@@ -369,8 +314,39 @@ function onLineMove(event) {
   hoverIndex.value = nearest
 }
 
-function toggleCallout(name) {
-  activeCallout.value = activeCallout.value === name ? '' : name
+
+function toggleGroup(name) {
+  const next = new Set(openGroups.value)
+  if (next.has(name)) next.delete(name)
+  else next.add(name)
+  openGroups.value = next
+}
+
+function toggleItem(id) {
+  const next = new Set(openItems.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  openItems.value = next
+  selectItem(id)
+}
+
+function selectItem(id) {
+  selectedItem.value = selectedItem.value === id ? '' : id
+  page.value = 1
+}
+
+function clearItem() {
+  selectedItem.value = ''
+  page.value = 1
+}
+
+function shortRule(text) {
+  return text.replace(/^\d+[、.．]\s*/, '').split(/[；。\n]/)[0]
+}
+
+function showRuleDetail(group, item, rule) {
+  activeDetail.value = { group: group.name, item: item.name, ...rule }
+  detailOpen.value = true
 }
 </script>
 
@@ -413,6 +389,56 @@ function toggleCallout(name) {
         <h2>智能质检统计结果</h2>
         <p class="stats-period">统计时间 {{ periodLabel }}</p>
       </div>
+
+      <div class="stats-dashboard">
+        <article class="stats-card score-card">
+          <div class="card-title"><h3>总体得分统计</h3><span class="card-meta">系统评分 · 100分制</span></div>
+          <div class="score-top">
+            <div>
+              <div class="score-label">平均系统得分</div>
+              <div class="score-number"><strong>{{ summary.count ? summary.average.toFixed(2) : '—' }}</strong><span>/ 100</span></div>
+              <span class="card-meta">{{ summary.count ? '包含正常与问题录音' : '当前区间暂无录音' }}</span>
+            </div>
+            <div class="score-small-grid">
+              <div class="mini-stat"><span>质检总量</span><b>{{ summary.count }}<small> 条</small></b></div>
+              <div class="mini-stat"><span>中位数</span><b>{{ summary.median ?? '—' }}</b></div>
+              <div class="mini-stat"><span>最高得分</span><b>{{ summary.max ?? '—' }}</b></div>
+              <div class="mini-stat"><span>最低得分</span><b>{{ summary.min ?? '—' }}</b></div>
+            </div>
+          </div>
+          <div class="score-subhead">
+            <span>{{ scoreView === 'ability' ? '三类能力平均得分' : '系统得分区间分布' }}</span>
+            <div class="score-tabs" role="group" aria-label="得分统计图切换">
+              <button type="button" :class="{ active: scoreView === 'ability' }" :aria-pressed="scoreView === 'ability'" @click="scoreView = 'ability'">能力得分</button>
+              <button type="button" :class="{ active: scoreView === 'distribution' }" :aria-pressed="scoreView === 'distribution'" @click="scoreView = 'distribution'">分数分布</button>
+            </div>
+          </div>
+          <div v-if="scoreView === 'ability'">
+            <div v-for="group in summary.groups" :key="group.name" class="ability-row">
+              <span>{{ group.name }}</span>
+              <div class="ability-track" :title="'得分率 ' + group.rate.toFixed(1) + '%'"><i :style="{ width: group.rate + '%', background: modules.find((item) => item.name === group.name)?.color }"></i></div>
+              <div class="ability-value">{{ summary.count ? group.average.toFixed(2) : '—' }}<small> / {{ group.cap }}分</small></div>
+            </div>
+          </div>
+          <div v-else class="score-distribution">
+            <div v-for="bucket in distribution" :key="bucket.label" class="distribution-column" :style="{ height: bucket.height + 'px' }" :title="bucket.label + '分：' + bucket.count + '条'"><b>{{ bucket.count }}</b><span>{{ bucket.label }}</span></div>
+          </div>
+        </article>
+
+        <article class="stats-card analysis-card">
+          <div class="card-title"><h3 class="analysis-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5zM14 3v5h5M8 12h8m-8 4h6"/></svg>统计分析结论</h3><span class="card-meta">随统计区间更新</span></div>
+          <template v-if="summary.count">
+            <div class="analysis-lines">
+              <div class="analysis-line"><span class="analysis-label">总体概况</span><p>本期质检 <b>{{ summary.count }}条</b>，系统平均得分 <b>{{ summary.average.toFixed(2) }}分</b>；严重问题 <b>{{ summary.risks.severe }}条</b>，占比 {{ percentage(summary.risks.severe, summary.count) }}%。</p></div>
+              <div class="analysis-line"><span class="analysis-label">能力表现</span><p>{{ summary.weakest.name }}平均得分率 <b>{{ summary.weakest.rate.toFixed(1) }}%</b>，在三个维度中较低，建议重点关注。</p></div>
+              <div class="analysis-line"><span class="analysis-label">重点问题</span><p v-if="summary.totalHits">{{ summary.frequent.name }}命中 <b>{{ summary.frequent.count }}次</b>，占比 {{ percentage(summary.frequent.count, summary.totalHits) }}%；{{ summary.largestDeduction.name }}累计扣分最多。</p><p v-else>当前区间暂无评分项扣分记录。</p></div>
+              <div class="analysis-line is-recommend"><span class="analysis-label">改进建议</span><p v-if="topItemNames">优先抽查<b>{{ topItemNames }}</b>，再针对{{ summary.weakest.name }}开展专项复核。</p><p v-else>本期未发现扣分，建议继续抽样复核，关注评分结果的一致性。</p></div>
+            </div>
+            <div class="risk-pills"><span class="risk-pill is-normal">正常 <b>{{ summary.risks.normal }}条</b> · {{ percentage(summary.risks.normal, summary.count) }}%</span><span class="risk-pill is-general">一般问题 <b>{{ summary.risks.general }}条</b> · {{ percentage(summary.risks.general, summary.count) }}%</span><span class="risk-pill is-severe">严重问题 <b>{{ summary.risks.severe }}条</b> · {{ percentage(summary.risks.severe, summary.count) }}%</span></div>
+          </template>
+          <p v-else class="chart-empty">当前时间段暂无数据，请调整统计区间。</p>
+        </article>
+
       <div class="stats-charts">
       <article class="stats-chart">
         <div class="line-head">
@@ -505,44 +531,60 @@ function toggleCallout(name) {
           </svg>
           <div v-if="hoverPoint" class="line-tip" :class="`is-${tipAlign}`" :style="{ left: `${(hoverPoint.x / lineModel.width) * 100}%` }">
             <strong>{{ hoverPoint.date }}</strong>
-            <span v-if="seriesVisible('general')"><i :style="{ background: riskSeries[0].color }"></i>一般问题 {{ hoverPoint.general }}次</span>
-            <span v-if="seriesVisible('severe')"><i :style="{ background: riskSeries[1].color }"></i>严重问题 {{ hoverPoint.severe }}次</span>
-            <span>质检 {{ hoverPoint.total }}通</span>
+            <span v-if="seriesVisible('general')"><i :style="{ background: riskSeries[0].color }"></i>一般问题 {{ hoverPoint.general }}条</span>
+            <span v-if="seriesVisible('severe')"><i :style="{ background: riskSeries[1].color }"></i>严重问题 {{ hoverPoint.severe }}条</span>
+            <span>质检 {{ hoverPoint.total }}条</span>
           </div>
         </div>
         <p v-else class="chart-empty">该时间段暂无质检记录</p>
       </article>
 
-      <article class="stats-chart">
+
+      <article class="stats-chart rules-chart">
         <h2>扣分规则统计</h2>
-        <div v-if="deductionCount" class="pie-chart">
-          <svg :viewBox="`0 0 ${pieModel.board.width} ${pieModel.board.height}`" role="img" :aria-label="`扣分规则玫瑰图，按扣分次数，${periodLabel}`">
-            <path v-for="group in pieModel.groups" :key="group.name" class="rose-group" :d="group.d" :fill="group.color" />
-            <path v-for="slice in pieModel.petals" :key="slice.key" :d="slice.d" :fill="slice.color">
-              <title>{{ slice.module }} / {{ slice.name }}</title>
-            </path>
-            <g
-              v-for="item in pieModel.callouts"
-              :key="item.key"
-              class="rose-callout"
-              :class="{ 'is-active': activeCallout === item.module }"
-              @click="toggleCallout(item.module)"
-            >
-              <polyline class="rose-hit" :points="item.points" />
-              <polyline :points="item.points" fill="none" :stroke="item.color" />
-              <circle :cx="item.rimX" :cy="item.rimY" r="2.2" :fill="item.color" />
-              <text :x="item.textX" :y="item.y - 7" :text-anchor="item.anchor" class="rose-label">{{ item.name }}</text>
-              <text :x="item.textX" :y="item.y + 10" :text-anchor="item.anchor" class="rose-label-meta">{{ item.count }}次 {{ item.percent }}%</text>
-            </g>
-          </svg>
+        <div class="rose-layout">
+          <div ref="rosePlot" class="rose-plot">
+            <div v-if="deductionCount" class="pie-chart">
+              <svg :viewBox="'0 0 ' + pieModel.board.width + ' ' + pieModel.board.height" role="img" :aria-label="'扣分规则玫瑰图，' + periodLabel">
+                <path v-for="group in pieModel.groups" :key="group.name" class="rose-group" :d="group.d" :fill="group.color" />
+                <path v-for="slice in pieModel.petals" :key="slice.key" :d="slice.d" :fill="slice.color"><title>{{ slice.module }} / {{ slice.name }}：{{ slice.count }}次</title></path>
+                <g v-for="item in pieModel.callouts" :key="item.key" class="rose-callout">
+                  <polyline :points="item.points" fill="none" :stroke="item.color" />
+                  <circle :cx="item.rimX" :cy="item.rimY" r="2.4" :fill="item.color" />
+                  <text :x="item.textX" :y="item.y - 7" :text-anchor="item.anchor" class="rose-label">{{ item.name }}</text>
+                  <text :x="item.textX" :y="item.y + 12" :text-anchor="item.anchor" class="rose-label-meta">{{ item.count }}次 {{ item.percent }}%</text>
+                </g>
+              </svg>
+            </div>
+            <p v-else class="chart-empty">该时间段暂无扣分</p>
+          </div>
+          <div class="rules-tree-panel">
+            <div class="rules-tree-head"><strong>三级规则目录</strong><span>点击细则查看完整条文</span></div>
+            <div class="rules-tree-scroll">
+              <div v-for="group in ruleTree" :key="group.name" class="rule-group">
+                <button type="button" class="rule-group-button" :aria-expanded="openGroups.has(group.name)" @click="toggleGroup(group.name)"><i class="rule-caret" :class="{ open: openGroups.has(group.name) }"></i><i class="rule-dot" :style="{ background: modules.find((item) => item.name === group.name)?.color }"></i><b>{{ group.name }}</b><small>{{ group.count }}次</small></button>
+                <div v-if="openGroups.has(group.name)" class="rule-items">
+                  <div v-for="item in group.items" :key="item.id">
+                    <button type="button" class="rule-item-button" :class="{ selected: selectedItem === item.id }" :aria-expanded="openItems.has(item.id)" @click="toggleItem(item.id)"><i class="rule-caret" :class="{ open: openItems.has(item.id) }"></i><span>{{ item.name }}</span><small>{{ item.count }}次</small></button>
+                    <div v-if="openItems.has(item.id)" class="rule-leaves">
+                      <button v-for="rule in item.rules" :key="rule.id" type="button" class="rule-leaf" :title="rule.text" @click="showRuleDetail(group, item, rule)"><span>{{ shortRule(rule.text) }}</span><small>{{ rule.score === null ? '—' : rule.score + '分' }}</small></button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
-        <p v-else class="chart-empty">该时间段暂无扣分</p>
       </article>
     </div>
 
+      </div>
+
     <div class="stats-panel">
+      <div class="details-head"><div class="details-title"><h3>风险等级与命中规则明细</h3><span class="details-count">{{ visibleRows.length }}条问题录音</span><span v-if="selectedItem" class="selected-rule">规则：{{ selectedItemName }}</span></div><div class="details-actions"><button v-if="selectedItem" type="button" @click="clearItem">清除规则筛选</button><button type="button" :aria-expanded="expandedDetails" @click="expandedDetails = !expandedDetails">{{ expandedDetails ? '收起明细' : '展开查看' }}</button></div></div>
       <el-table
         :data="pageRows"
+        :height="expandedDetails ? 480 : 210"
         class="stats-table"
         :header-cell-style="{ color: '#6b7280', fontWeight: '600', background: '#f3f4f6' }"
       >
@@ -557,13 +599,13 @@ function toggleCallout(name) {
         <el-table-column label="命中规则" min-width="360" align="center">
           <template #default="{ row }">
             <div class="hit-tags">
-              <span v-for="hit in row.hits" :key="hit.id" class="hit-tag">{{ hit.name }}</span>
+              <button v-for="hit in row.hits" :key="hit.id" type="button" class="hit-tag" :class="{ active: selectedItem === hit.id }" @click="selectItem(hit.id)">{{ hit.name }}</button>
             </div>
           </template>
         </el-table-column>
         <template #empty>该时间段暂无问题录音</template>
       </el-table>
-      <div class="stats-pager">
+      <div class="stats-pager"><span class="pager-caption">共 {{ visibleRows.length }}条 · 一条记录可命中多个评分项</span>
         <el-config-provider :locale="pagerLocale">
           <el-pagination
             v-model:current-page="page"
@@ -578,6 +620,10 @@ function toggleCallout(name) {
       </div>
     </div>
     </div>
+    <el-dialog v-model="detailOpen" title="扣分规则细则" width="min(560px, calc(100vw - 32px))" append-to-body>
+      <template v-if="activeDetail"><p class="rule-detail-path">{{ activeDetail.group }} / {{ activeDetail.item }} / 三级细则</p><p class="rule-detail-text">{{ activeDetail.text }}</p><p class="rule-detail-score">{{ activeDetail.score === null ? '此条暂无标准分值' : '标准扣分：' + activeDetail.score + '分' }}</p></template>
+      <template #footer><el-button type="primary" @click="detailOpen = false">关闭</el-button></template>
+    </el-dialog>
   </section>
 </template>
 
@@ -1182,4 +1228,107 @@ function toggleCallout(name) {
     justify-items: end;
   }
 }
+
+/* The approved overview uses a compact first row and aligned chart columns. */
+.stats-filter{flex:none}
+.stats-result{flex:none;gap:14px;padding:0;border:0;background:transparent}
+.stats-result-head{padding:4px 1px 0}
+.stats-result-head h2{font-size:21px}
+.stats-period{font-weight:500}
+.stats-dashboard{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:auto 380px;gap:14px;align-items:stretch}
+.stats-charts{display:contents}
+.stats-card,.stats-dashboard .stats-chart{min-width:0;min-height:0;padding:18px 20px;border:1px solid #e2e7ef;border-radius:10px;background:#fff}
+.stats-dashboard .stats-chart{display:flex;flex-direction:column;height:100%}
+.card-title{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.card-title h3{margin:0;color:#253247;font-size:17px;font-weight:700}
+.card-meta{color:#7d899c;font-size:13px}
+.score-top{display:grid;grid-template-columns:170px 1fr;align-items:center;gap:16px;padding-bottom:14px;border-bottom:1px solid #edf0f5}
+.score-label{color:#6a778b;font-size:14px}
+.score-number{display:flex;align-items:baseline;gap:5px;line-height:1.1;margin:5px 0 7px;color:#327dff}
+.score-number strong{font-size:44px;font-weight:750;letter-spacing:-1.8px;font-variant-numeric:tabular-nums}
+.score-number>span{color:#929eb0;font-size:15px}
+.score-small-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}
+.mini-stat{display:flex;align-items:center;justify-content:space-between;gap:6px;color:#7a8799;font-size:13px}
+.mini-stat b{font-size:19px;color:#344157;font-weight:650;font-variant-numeric:tabular-nums}
+.mini-stat small{font-size:12px;font-weight:400;color:#8d99aa}
+.score-subhead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:13px 0 9px}
+.score-subhead>span{font-size:14px;font-weight:600}
+.score-tabs{display:flex;gap:3px;padding:2px;border-radius:5px;background:#f2f5fa}
+.score-tabs button{padding:3px 7px;border:0;border-radius:4px;color:#8a95a6;background:transparent;font-size:12px;white-space:nowrap}
+.score-tabs button.active{color:#326ec2;background:#fff;box-shadow:0 1px 4px #d8e1ee}
+.ability-row{display:grid;grid-template-columns:70px minmax(40px,1fr) 88px;align-items:center;gap:12px;margin-top:10px;font-size:14px}
+.ability-track{height:7px;border-radius:8px;background:#edf1f6;overflow:hidden}
+.ability-track i{display:block;height:100%;border-radius:8px}
+.ability-value{text-align:right;white-space:nowrap;font-size:13px;font-variant-numeric:tabular-nums}
+.ability-value small{color:#8794a6}
+.score-distribution{height:94px;display:flex;align-items:flex-end;gap:18px;padding:7px 15px 18px}
+.distribution-column{position:relative;flex:1;min-height:1px;border-radius:4px 4px 0 0;background:#75aaff}
+.distribution-column b{position:absolute;top:-20px;width:100%;text-align:center;color:#6e8098;font-size:12px;font-weight:500}
+.distribution-column>span{position:absolute;bottom:-21px;left:-25%;width:150%;text-align:center;color:#9aa6b7;white-space:nowrap;font-size:12px}
+.analysis-card{align-self:stretch;display:flex;flex-direction:column;background:linear-gradient(115deg,#fff 50%,#f9fbff)}
+.analysis-card .card-title{margin-bottom:16px}
+.analysis-heading{display:flex;align-items:center;gap:8px}
+.analysis-heading svg{width:19px;height:19px;fill:none;stroke:#327dff;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.analysis-lines{display:flex;flex:1;flex-direction:column;gap:12px;justify-content:space-between}
+.analysis-line{display:grid;grid-template-columns:68px minmax(0,1fr);gap:10px;align-items:start}
+.analysis-label{margin-top:1px;padding:3px 4px;border-radius:4px;background:#f0f4fa;color:#64748a;text-align:center;font-size:12px;white-space:nowrap}
+.analysis-line p{margin:0;color:#59677c;font-size:14px;line-height:1.8}
+.analysis-line b{color:#304059;font-weight:650}
+.analysis-line.is-recommend{margin-top:2px;padding-top:16px;border-top:1px dashed #e0e6ef}
+.analysis-line.is-recommend .analysis-label{color:#256bd5;background:#eaf2ff}
+.risk-pills{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:16px}
+.risk-pill{padding:3px 9px;border-radius:4px;white-space:nowrap;font-size:12px}
+.risk-pill b{font-size:14px;margin-left:2px}
+.risk-pill.is-normal{color:#168970;background:#eaf7f2}.risk-pill.is-general{color:#a8761d;background:#fff6e5}.risk-pill.is-severe{color:#d64567;background:#fff0f4}
+.stats-dashboard .stats-chart h2,.line-head h2{font-size:17px}
+.line-legend{flex-direction:row;align-items:center;gap:14px}
+.line-chart{flex:1;min-height:0;margin-top:14px;display:flex;align-items:center}
+.line-chart svg{height:100%;min-height:0}
+.line-label{font-size:12px}
+.rose-layout{display:grid;grid-template-columns:minmax(0,3fr) minmax(180px,2fr);gap:12px;flex:1;min-height:0;margin-top:12px}
+.rose-plot{display:flex;align-items:center;min-width:0;min-height:0}
+.pie-chart{display:block;width:100%;margin:0}
+.pie-chart svg{display:block;width:100%;height:272px;overflow:visible}
+.rose-callout{cursor:default;pointer-events:none}
+.rose-label{fill:#253247;font-size:14px;font-weight:650}
+.rose-label-meta{fill:#7d899c;font-size:13px}
+.rose-callout polyline{stroke-width:1.2}
+.rules-tree-panel{display:flex;flex-direction:column;min-width:0;min-height:0;padding-left:12px;border-left:1px solid #edf0f6}
+.rules-tree-head{display:flex;align-items:center;justify-content:space-between;gap:5px;margin-bottom:7px;font-size:13px}
+.rules-tree-head strong{font-weight:600;white-space:nowrap}
+.rules-tree-head>span{font-size:12px;color:#8794a7}
+.rules-tree-scroll{flex:1;min-height:0;overflow:auto;padding-right:3px;scrollbar-width:thin;scrollbar-color:#ccd5e2 transparent}
+.rule-group{margin-bottom:5px}
+.rule-group-button,.rule-item-button{display:flex;align-items:center;gap:6px;width:100%;min-width:0;padding:5px 4px;border:0;border-radius:4px;background:transparent;text-align:left;font-size:13px}
+.rule-group-button:hover,.rule-item-button:hover{background:#f2f6fc}
+.rule-group-button b{flex:1;font-weight:600}.rule-group-button small{color:#8b98ab;font-size:12px}
+.rule-caret{display:inline-block;flex:0 0 auto;width:6px;height:6px;margin-right:3px;border-right:1.5px solid #96a1b2;border-bottom:1.5px solid #96a1b2;transform:rotate(-45deg)}
+.rule-caret.open{transform:rotate(45deg);margin-top:-3px}
+.rule-dot{display:inline-block;flex:0 0 auto;width:7px;height:7px;border-radius:2px}
+.rule-items{margin-left:12px;padding-left:7px;border-left:1px solid #e8edf5}
+.rule-item-button{color:#607087}
+.rule-item-button>span{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.rule-item-button small{color:#94a0b1;font-size:12px}.rule-item-button.selected{color:#286dd8;background:#eaf2ff}
+.rule-leaves{margin-left:12px;padding-left:8px;border-left:1px dashed #dce4ef}
+.rule-leaf{display:flex;gap:5px;width:100%;padding:5px 2px;border:0;color:#7e8a9d;background:transparent;text-align:left;font-size:12px}
+.rule-leaf>span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rule-leaf small{color:#b17a31;font-size:12px;white-space:nowrap}.rule-leaf:hover>span{color:#286dd8;text-decoration:underline}
+.stats-panel{flex:none;padding:14px 18px 9px;border-color:#e2e7ef;border-radius:10px}
+.details-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.details-title{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+.details-title h3{margin:0;font-size:16px}.details-count{padding:1px 7px;border-radius:4px;background:#f1f4f9;color:#8b97a8;font-size:12px}
+.selected-rule{padding:2px 7px;border-radius:4px;background:#eef5ff;color:#3377dc;font-size:12px}
+.details-actions{display:flex;align-items:center;gap:9px;flex-shrink:0}.details-actions button{padding:4px;border:0;color:#6d82a3;background:transparent;font-size:12px}.details-actions button:hover{color:#327dff}
+.stats-table :deep(th.el-table__cell){height:36px;font-size:14px}.stats-table :deep(td.el-table__cell){padding-top:7px;padding-bottom:7px;font-size:14px}
+.hit-tags{gap:4px}.hit-tag{border:0;padding:2px 5px;font-size:12px;line-height:18px}.hit-tag.active{color:#2d6fd4;background:#eaf2ff}
+.stats-pager{align-items:center;justify-content:space-between;gap:12px;padding-top:9px;flex-wrap:wrap}
+.pager-caption{color:#9aa5b5;font-size:12px}
+.rule-detail-path{margin:0 0 16px;color:#8795a9;font-size:13px}
+.rule-detail-text{margin:12px 0;color:#344157;font-size:15px;line-height:1.9;white-space:pre-line}
+.rule-detail-score{margin:18px 0 0;color:#bc7932;font-size:13px}
+button:focus-visible{outline:3px solid #aacaff;outline-offset:2px}
+@media(min-width:1750px){.stats-card,.stats-dashboard .stats-chart{padding:19px 22px}.score-top{grid-template-columns:200px 1fr}.score-number strong{font-size:48px}.analysis-line p{font-size:15px}}
+@media(max-width:1200px){.stats-card,.stats-dashboard .stats-chart{padding:15px}.score-top{grid-template-columns:136px 1fr;gap:9px}.score-number strong{font-size:38px}.score-small-grid{gap:8px}.mini-stat{font-size:12px}.mini-stat b{font-size:17px}.analysis-line{grid-template-columns:60px minmax(0,1fr);gap:7px}.analysis-line p{font-size:13px}.ability-row{grid-template-columns:58px minmax(0,1fr) 76px;gap:7px;font-size:12px}.rules-tree-panel{padding-left:8px}.rules-tree-head>span{display:none}.line-legend{gap:7px}}
+@media(max-width:1150px){.stats-dashboard{grid-template-columns:1fr;grid-template-rows:none;grid-auto-rows:auto}.stats-dashboard .stats-chart{min-height:340px}.line-chart{height:250px;flex:none}.rose-layout{min-height:260px}.rules-tree-scroll{max-height:260px}.score-top{grid-template-columns:180px 1fr}.score-small-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.mini-stat{flex-direction:column;gap:1px}.analysis-line p{font-size:14px}}
+@media(max-width:760px){.stats-result-head{align-items:flex-start;flex-direction:column}.stats-result-head h2{font-size:18px}.stats-card,.stats-dashboard .stats-chart{padding:13px}.score-top{grid-template-columns:130px 1fr}.score-small-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.mini-stat{flex-direction:row}.score-number strong{font-size:35px}.score-label{font-size:12px}.card-title h3,.stats-dashboard .stats-chart h2{font-size:15px}.analysis-line{grid-template-columns:58px minmax(0,1fr)}.analysis-line p{font-size:13px}.rose-layout{grid-template-columns:1fr}.rules-tree-panel{border-left:0;border-top:1px solid #edf0f6;padding:12px 0 0}.rules-tree-scroll{height:190px;max-height:190px;flex:none}.rules-tree-head>span{display:inline}.details-head{align-items:flex-start}.details-actions{flex-direction:column;gap:3px}.details-title h3{font-size:14px}.stats-pager{align-items:flex-start;flex-direction:column}.line-head{flex-wrap:wrap}.line-chart{height:215px}.stats-period{font-size:12px}}
+
 </style>
