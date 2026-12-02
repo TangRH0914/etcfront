@@ -44,7 +44,6 @@ const daily = computed(() => (singleDay.value ? hourlyRiskCounts(rows.value, app
 const modules = computed(() => deductionModules(rows.value))
 const deductionCount = computed(() => modules.value.reduce((sum, item) => sum + item.count, 0))
 
-const scoreView = ref('ability')
 const expandedDetails = ref(false)
 const openGroups = ref(new Set(['服务能力']))
 const openItems = ref(new Set(['wording']))
@@ -56,6 +55,26 @@ let roseObserver
 
 const summary = computed(() => qualityScoreSummary(rows.value))
 const distribution = computed(() => qualityScoreDistribution(rows.value))
+const manualReviewCount = computed(() => rows.value.filter((row) => row.systemScore < 80).length)
+const scoreChartView = ref('distribution')
+const scoreColumnModel = computed(() => {
+  const isDistribution = scoreChartView.value === 'distribution'
+  const columns = isDistribution
+    ? distribution.value.map((bucket) => ({ label: bucket.label + '分', value: bucket.width, text: bucket.width.toFixed(1) + '%', cap: null }))
+    : summary.value.groups.map((group) => ({ label: group.name, value: group.average, text: summary.value.count ? group.average.toFixed(2) : '—', cap: group.cap, color: modules.value.find((module) => module.name === group.name)?.color }))
+  const step = 10
+  const ceiling = Math.max(step, Math.ceil(Math.max(...columns.map((column) => isDistribution ? column.value : column.cap)) / step) * step)
+  const ticks = Array.from({ length: ceiling / step + 1 }, (_, index) => ({
+    value: ceiling - index * step,
+    position: index * step / ceiling * 100,
+  }))
+  return {
+    columns: columns.map((column) => ({ ...column, height: column.value / ceiling * 100 })),
+    ticks,
+    unit: isDistribution ? '%' : '分',
+    label: isDistribution ? '得分分布' : '能力得分',
+  }
+})
 const ruleTree = computed(() => frequencyOrder(summary.value.groups).map((group) => ({
   ...group,
   items: frequencyOrder(group.items),
@@ -391,52 +410,69 @@ function showRuleDetail(group, item, rule) {
       </div>
 
       <div class="stats-dashboard">
-        <article class="stats-card score-card">
-          <div class="card-title"><h3>总体得分统计</h3><span class="card-meta">系统评分 · 100分制</span></div>
-          <div class="score-top">
-            <div>
-              <div class="score-label">平均系统得分</div>
-              <div class="score-number"><strong>{{ summary.count ? summary.average.toFixed(2) : '—' }}</strong><span>/ 100</span></div>
-              <span class="card-meta">{{ summary.count ? '包含正常与问题录音' : '当前区间暂无录音' }}</span>
+
+        <article class="stats-card qso-score">
+          <h3 class="qso-title">总体得分统计</h3>
+          <div class="qso-totals">
+            <div class="qso-average">
+              <span>平均系统得分</span>
+              <div><strong>{{ summary.count ? summary.average.toFixed(2) : '—' }}</strong><span>分</span></div>
             </div>
-            <div class="score-small-grid">
-              <div class="mini-stat"><span>质检总量</span><b>{{ summary.count }}<small> 条</small></b></div>
-              <div class="mini-stat"><span>中位数</span><b>{{ summary.median ?? '—' }}</b></div>
-              <div class="mini-stat"><span>最高得分</span><b>{{ summary.max ?? '—' }}</b></div>
-              <div class="mini-stat"><span>最低得分</span><b>{{ summary.min ?? '—' }}</b></div>
+            <div class="qso-review">
+              <span>需要人工复核占比</span>
+              <div><strong>{{ summary.count ? percentage(manualReviewCount, summary.count) : '—' }}</strong><span v-if="summary.count">%</span></div>
             </div>
           </div>
-          <div class="score-subhead">
-            <span>{{ scoreView === 'ability' ? '三类能力平均得分' : '系统得分区间分布' }}</span>
-            <div class="score-tabs" role="group" aria-label="得分统计图切换">
-              <button type="button" :class="{ active: scoreView === 'ability' }" :aria-pressed="scoreView === 'ability'" @click="scoreView = 'ability'">能力得分</button>
-              <button type="button" :class="{ active: scoreView === 'distribution' }" :aria-pressed="scoreView === 'distribution'" @click="scoreView = 'distribution'">分数分布</button>
+          <section class="qso-score-chart" :aria-label="scoreColumnModel.label">
+            <div class="qso-chart-head">
+              <h4>{{ scoreChartView === 'ability' ? '平均得分' : '得分分布' }}</h4>
+              <div class="qso-chart-switch" role="group" aria-label="选择统计图">
+                <button type="button" :aria-pressed="scoreChartView === 'distribution'" :class="{ active: scoreChartView === 'distribution' }" @click="scoreChartView = 'distribution'">得分分布</button>
+                <button type="button" :aria-pressed="scoreChartView === 'ability'" :class="{ active: scoreChartView === 'ability' }" @click="scoreChartView = 'ability'">能力得分</button>
+              </div>
             </div>
-          </div>
-          <div v-if="scoreView === 'ability'">
-            <div v-for="group in summary.groups" :key="group.name" class="ability-row">
-              <span>{{ group.name }}</span>
-              <div class="ability-track" :title="'得分率 ' + group.rate.toFixed(1) + '%'"><i :style="{ width: group.rate + '%', background: modules.find((item) => item.name === group.name)?.color }"></i></div>
-              <div class="ability-value">{{ summary.count ? group.average.toFixed(2) : '—' }}<small> / {{ group.cap }}分</small></div>
+            <div v-if="scoreChartView === 'distribution'" class="qso-column-chart" :aria-label="scoreColumnModel.label">
+              <div class="qso-column-grid" aria-hidden="true">
+                <div v-for="tick in scoreColumnModel.ticks" :key="tick.value" class="qso-gridline" :style="{ top: tick.position + '%' }"><span>{{ tick.value }}{{ scoreColumnModel.unit }}</span></div>
+              </div>
+              <div class="qso-columns">
+                <div v-for="column in scoreColumnModel.columns" :key="column.label" class="qso-column" :aria-label="column.label + '：' + column.text + (column.cap ? '分，满分' + column.cap + '分' : '')">
+                  <div class="qso-column-space">
+                    <div class="qso-column-bar" :style="{ height: column.height + '%', backgroundColor: column.color }">
+                      <b class="qso-column-value">{{ column.text }}<span v-if="column.cap"> / {{ column.cap }}</span></b>
+                    </div>
+                  </div>
+                  <span class="qso-column-label">{{ column.label }}</span>
+                </div>
+              </div>
             </div>
-          </div>
-          <div v-else class="score-distribution">
-            <div v-for="bucket in distribution" :key="bucket.label" class="distribution-column" :style="{ height: bucket.height + 'px' }" :title="bucket.label + '分：' + bucket.count + '条'"><b>{{ bucket.count }}</b><span>{{ bucket.label }}</span></div>
-          </div>
+            <div v-else class="qso-ability-bars" aria-label="平均得分">
+              <div v-for="group in summary.groups" :key="group.name" class="qso-ability-bar-row">
+                <span>{{ group.name }}</span>
+                <div class="qso-ability-track" role="progressbar" :aria-label="group.name" :aria-valuenow="summary.count ? group.average : undefined" aria-valuemin="0" :aria-valuemax="group.cap" :aria-valuetext="summary.count ? group.average.toFixed(2) + '分，满分' + group.cap + '分' : '暂无数据'">
+                  <i :style="{ width: group.rate + '%', backgroundColor: modules.find((module) => module.name === group.name)?.color }"></i>
+                </div>
+                <b>{{ summary.count ? group.average.toFixed(2) : '—' }}<span> / {{ group.cap }}分</span></b>
+              </div>
+            </div>
+          </section>
         </article>
 
-        <article class="stats-card analysis-card">
-          <div class="card-title"><h3 class="analysis-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5zM14 3v5h5M8 12h8m-8 4h6"/></svg>统计分析结论</h3><span class="card-meta">随统计区间更新</span></div>
+        <article class="stats-card qso-analysis">
+          <h3 class="qso-title">统计分析结论</h3>
           <template v-if="summary.count">
-            <div class="analysis-lines">
-              <div class="analysis-line"><span class="analysis-label">总体概况</span><p>本期质检 <b>{{ summary.count }}条</b>，系统平均得分 <b>{{ summary.average.toFixed(2) }}分</b>；严重问题 <b>{{ summary.risks.severe }}条</b>，占比 {{ percentage(summary.risks.severe, summary.count) }}%。</p></div>
-              <div class="analysis-line"><span class="analysis-label">能力表现</span><p>{{ summary.weakest.name }}平均得分率 <b>{{ summary.weakest.rate.toFixed(1) }}%</b>，在三个维度中较低，建议重点关注。</p></div>
-              <div class="analysis-line"><span class="analysis-label">重点问题</span><p v-if="summary.totalHits">{{ summary.frequent.name }}命中 <b>{{ summary.frequent.count }}次</b>，占比 {{ percentage(summary.frequent.count, summary.totalHits) }}%；{{ summary.largestDeduction.name }}累计扣分最多。</p><p v-else>当前区间暂无评分项扣分记录。</p></div>
-              <div class="analysis-line is-recommend"><span class="analysis-label">改进建议</span><p v-if="topItemNames">优先抽查<b>{{ topItemNames }}</b>，再针对{{ summary.weakest.name }}开展专项复核。</p><p v-else>本期未发现扣分，建议继续抽样复核，关注评分结果的一致性。</p></div>
+            <div class="qso-risk-totals" aria-label="风险等级统计">
+              <div class="qso-risk is-normal"><span>正常</span><div><strong>{{ summary.risks.normal }}</strong><span>条</span><em>{{ percentage(summary.risks.normal, summary.count) }}%</em></div></div>
+              <div class="qso-risk is-general"><span>一般问题</span><div><strong>{{ summary.risks.general }}</strong><span>条</span><em>{{ percentage(summary.risks.general, summary.count) }}%</em></div></div>
+              <div class="qso-risk is-severe"><span>严重问题</span><div><strong>{{ summary.risks.severe }}</strong><span>条</span><em>{{ percentage(summary.risks.severe, summary.count) }}%</em></div></div>
             </div>
-            <div class="risk-pills"><span class="risk-pill is-normal">正常 <b>{{ summary.risks.normal }}条</b> · {{ percentage(summary.risks.normal, summary.count) }}%</span><span class="risk-pill is-general">一般问题 <b>{{ summary.risks.general }}条</b> · {{ percentage(summary.risks.general, summary.count) }}%</span><span class="risk-pill is-severe">严重问题 <b>{{ summary.risks.severe }}条</b> · {{ percentage(summary.risks.severe, summary.count) }}%</span></div>
+            <div class="qso-insights">
+              <div class="qso-insight"><h4>能力表现</h4><p><b>{{ summary.weakest.name }}</b>平均得分率为 <b>{{ summary.weakest.rate.toFixed(1) }}%</b>，在三类能力中最低。</p></div>
+              <div class="qso-insight"><h4>重点问题</h4><p v-if="summary.totalHits"><b>{{ summary.frequent.name }}</b>命中 <b>{{ summary.frequent.count }}次</b>，占比 {{ percentage(summary.frequent.count, summary.totalHits) }}%；<b>{{ summary.largestDeduction.name }}</b>累计扣分最多。</p><p v-else>当前区间暂无扣分记录。</p></div>
+              <div class="qso-insight qso-recommend"><h4>改进建议</h4><p v-if="topItemNames">优先复核<b>{{ topItemNames }}</b>，针对{{ summary.weakest.name }}开展专项复核。</p><p v-else>继续抽样复核，关注评分结果的一致性。</p></div>
+            </div>
           </template>
-          <p v-else class="chart-empty">当前时间段暂无数据，请调整统计区间。</p>
+          <p v-else class="chart-empty">暂无质检数据</p>
         </article>
 
       <div class="stats-charts">
@@ -559,7 +595,7 @@ function showRuleDetail(group, item, rule) {
             <p v-else class="chart-empty">该时间段暂无扣分</p>
           </div>
           <div class="rules-tree-panel">
-            <div class="rules-tree-head"><strong>三级规则目录</strong><span>点击细则查看完整条文</span></div>
+            <div class="rules-tree-head"><strong>三级规则目录</strong></div>
             <div class="rules-tree-scroll">
               <div v-for="group in ruleTree" :key="group.name" class="rule-group">
                 <button type="button" class="rule-group-button" :aria-expanded="openGroups.has(group.name)" @click="toggleGroup(group.name)"><i class="rule-caret" :class="{ open: openGroups.has(group.name) }"></i><i class="rule-dot" :style="{ background: modules.find((item) => item.name === group.name)?.color }"></i><b>{{ group.name }}</b><small>{{ group.count }}次</small></button>
@@ -1239,47 +1275,7 @@ function showRuleDetail(group, item, rule) {
 .stats-charts{display:contents}
 .stats-card,.stats-dashboard .stats-chart{min-width:0;min-height:0;padding:18px 20px;border:1px solid #e2e7ef;border-radius:10px;background:#fff}
 .stats-dashboard .stats-chart{display:flex;flex-direction:column;height:100%}
-.card-title{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
-.card-title h3{margin:0;color:#253247;font-size:17px;font-weight:700}
-.card-meta{color:#7d899c;font-size:13px}
-.score-top{display:grid;grid-template-columns:170px 1fr;align-items:center;gap:16px;padding-bottom:14px;border-bottom:1px solid #edf0f5}
-.score-label{color:#6a778b;font-size:14px}
-.score-number{display:flex;align-items:baseline;gap:5px;line-height:1.1;margin:5px 0 7px;color:#327dff}
-.score-number strong{font-size:44px;font-weight:750;letter-spacing:-1.8px;font-variant-numeric:tabular-nums}
-.score-number>span{color:#929eb0;font-size:15px}
-.score-small-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}
-.mini-stat{display:flex;align-items:center;justify-content:space-between;gap:6px;color:#7a8799;font-size:13px}
-.mini-stat b{font-size:19px;color:#344157;font-weight:650;font-variant-numeric:tabular-nums}
-.mini-stat small{font-size:12px;font-weight:400;color:#8d99aa}
-.score-subhead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:13px 0 9px}
-.score-subhead>span{font-size:14px;font-weight:600}
-.score-tabs{display:flex;gap:3px;padding:2px;border-radius:5px;background:#f2f5fa}
-.score-tabs button{padding:3px 7px;border:0;border-radius:4px;color:#8a95a6;background:transparent;font-size:12px;white-space:nowrap}
-.score-tabs button.active{color:#326ec2;background:#fff;box-shadow:0 1px 4px #d8e1ee}
-.ability-row{display:grid;grid-template-columns:70px minmax(40px,1fr) 88px;align-items:center;gap:12px;margin-top:10px;font-size:14px}
-.ability-track{height:7px;border-radius:8px;background:#edf1f6;overflow:hidden}
-.ability-track i{display:block;height:100%;border-radius:8px}
-.ability-value{text-align:right;white-space:nowrap;font-size:13px;font-variant-numeric:tabular-nums}
-.ability-value small{color:#8794a6}
-.score-distribution{height:94px;display:flex;align-items:flex-end;gap:18px;padding:7px 15px 18px}
-.distribution-column{position:relative;flex:1;min-height:1px;border-radius:4px 4px 0 0;background:#75aaff}
-.distribution-column b{position:absolute;top:-20px;width:100%;text-align:center;color:#6e8098;font-size:12px;font-weight:500}
-.distribution-column>span{position:absolute;bottom:-21px;left:-25%;width:150%;text-align:center;color:#9aa6b7;white-space:nowrap;font-size:12px}
-.analysis-card{align-self:stretch;display:flex;flex-direction:column;background:linear-gradient(115deg,#fff 50%,#f9fbff)}
-.analysis-card .card-title{margin-bottom:16px}
-.analysis-heading{display:flex;align-items:center;gap:8px}
-.analysis-heading svg{width:19px;height:19px;fill:none;stroke:#327dff;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-.analysis-lines{display:flex;flex:1;flex-direction:column;gap:12px;justify-content:space-between}
-.analysis-line{display:grid;grid-template-columns:68px minmax(0,1fr);gap:10px;align-items:start}
-.analysis-label{margin-top:1px;padding:3px 4px;border-radius:4px;background:#f0f4fa;color:#64748a;text-align:center;font-size:12px;white-space:nowrap}
-.analysis-line p{margin:0;color:#59677c;font-size:14px;line-height:1.8}
-.analysis-line b{color:#304059;font-weight:650}
-.analysis-line.is-recommend{margin-top:2px;padding-top:16px;border-top:1px dashed #e0e6ef}
-.analysis-line.is-recommend .analysis-label{color:#256bd5;background:#eaf2ff}
-.risk-pills{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:16px}
-.risk-pill{padding:3px 9px;border-radius:4px;white-space:nowrap;font-size:12px}
-.risk-pill b{font-size:14px;margin-left:2px}
-.risk-pill.is-normal{color:#168970;background:#eaf7f2}.risk-pill.is-general{color:#a8761d;background:#fff6e5}.risk-pill.is-severe{color:#d64567;background:#fff0f4}
+
 .stats-dashboard .stats-chart h2,.line-head h2{font-size:17px}
 .line-legend{flex-direction:row;align-items:center;gap:14px}
 .line-chart{flex:1;min-height:0;margin-top:14px;display:flex;align-items:center}
@@ -1330,5 +1326,72 @@ button:focus-visible{outline:3px solid #aacaff;outline-offset:2px}
 @media(max-width:1200px){.stats-card,.stats-dashboard .stats-chart{padding:15px}.score-top{grid-template-columns:136px 1fr;gap:9px}.score-number strong{font-size:38px}.score-small-grid{gap:8px}.mini-stat{font-size:12px}.mini-stat b{font-size:17px}.analysis-line{grid-template-columns:60px minmax(0,1fr);gap:7px}.analysis-line p{font-size:13px}.ability-row{grid-template-columns:58px minmax(0,1fr) 76px;gap:7px;font-size:12px}.rules-tree-panel{padding-left:8px}.rules-tree-head>span{display:none}.line-legend{gap:7px}}
 @media(max-width:1150px){.stats-dashboard{grid-template-columns:1fr;grid-template-rows:none;grid-auto-rows:auto}.stats-dashboard .stats-chart{min-height:340px}.line-chart{height:250px;flex:none}.rose-layout{min-height:260px}.rules-tree-scroll{max-height:260px}.score-top{grid-template-columns:180px 1fr}.score-small-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.mini-stat{flex-direction:column;gap:1px}.analysis-line p{font-size:14px}}
 @media(max-width:760px){.stats-result-head{align-items:flex-start;flex-direction:column}.stats-result-head h2{font-size:18px}.stats-card,.stats-dashboard .stats-chart{padding:13px}.score-top{grid-template-columns:130px 1fr}.score-small-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.mini-stat{flex-direction:row}.score-number strong{font-size:35px}.score-label{font-size:12px}.card-title h3,.stats-dashboard .stats-chart h2{font-size:15px}.analysis-line{grid-template-columns:58px minmax(0,1fr)}.analysis-line p{font-size:13px}.rose-layout{grid-template-columns:1fr}.rules-tree-panel{border-left:0;border-top:1px solid #edf0f6;padding:12px 0 0}.rules-tree-scroll{height:190px;max-height:190px;flex:none}.rules-tree-head>span{display:inline}.details-head{align-items:flex-start}.details-actions{flex-direction:column;gap:3px}.details-title h3{font-size:14px}.stats-pager{align-items:flex-start;flex-direction:column}.line-head{flex-wrap:wrap}.line-chart{height:215px}.stats-period{font-size:12px}}
+
+
+/* Overview follows the existing list and inspection pages. */
+.stats-dashboard .qso-score,.stats-dashboard .qso-analysis{padding:18px 20px;border-color:#e5e7eb;border-radius:8px;background:#fff}
+.qso-title{margin:0 0 14px;color:#1f2937;font-size:18px;font-weight:700;line-height:26px}
+.qso-totals{display:grid;grid-template-columns:170px minmax(0,1fr);gap:22px;align-items:center;min-height:72px}
+.qso-average>span{color:#6b7280;font-size:14px}
+.qso-average>div{display:flex;align-items:baseline;gap:6px;margin-top:6px}
+.qso-average strong{color:#2f7cf6;font-size:44px;font-weight:700;line-height:1.1;letter-spacing:-1px;font-variant-numeric:tabular-nums}
+.qso-average>div>span{color:#6b7280;font-size:14px}
+.qso-review{padding-left:28px;border-left:1px solid #eef0f3}
+.qso-review>span{color:#6b7280;font-size:14px;line-height:1.5}
+.qso-review>div{display:flex;align-items:baseline;gap:4px;margin-top:8px}
+.qso-review strong{color:#1f2937;font-size:32px;font-weight:600;line-height:1.15;font-variant-numeric:tabular-nums}
+.qso-review>div>span{color:#6b7280;font-size:16px}
+.qso-score-chart{margin-top:14px;padding-top:14px;border-top:1px solid #eef0f3}
+.qso-chart-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px}
+.qso-chart-head h4{margin:0;color:#1f2937;font-size:15px;line-height:22px;font-weight:600}
+.qso-chart-switch{display:inline-flex;flex-shrink:0;border:1px solid #dcdfe6;border-radius:4px;overflow:hidden}
+.qso-chart-switch button{min-height:30px;padding:0 12px;border:0;background:#fff;color:#606266;font:inherit;font-size:14px;cursor:pointer}
+.qso-chart-switch button+button{border-left:1px solid #dcdfe6}
+.qso-chart-switch button:hover{color:#409eff}
+.qso-chart-switch button.active{background:#409eff;color:#fff}
+.qso-column-chart{position:relative;height:160px;padding:27px 0 30px 42px}
+.qso-column-grid{position:absolute;inset:27px 0 30px 42px;pointer-events:none}
+.qso-gridline{position:absolute;left:0;right:0;border-top:1px solid #eef0f3}
+.qso-gridline:last-child{border-top-color:#dcdfe6}
+.qso-gridline>span{position:absolute;right:calc(100% + 8px);top:0;transform:translateY(-50%);color:#9aa3af;font-size:12px;white-space:nowrap}
+.qso-columns{position:relative;display:flex;justify-content:space-around;gap:18px;height:100%}
+.qso-column{position:relative;flex:1;min-width:0;max-width:120px;height:100%}
+.qso-column-space{height:100%;display:flex;align-items:flex-end;justify-content:center}
+.qso-column-bar{position:relative;width:68%;max-width:68px;background:#6eb0f5;border-radius:4px 4px 0 0}
+.qso-column-value{position:absolute;left:50%;top:-7px;transform:translate(-50%,-100%);color:#374151;font-size:14px;line-height:20px;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
+.qso-column-value>span{color:#6b7280;font-weight:400;font-size:13px}
+.qso-column-label{position:absolute;left:50%;bottom:-26px;transform:translateX(-50%);color:#6b7280;font-size:14px;line-height:20px;white-space:nowrap}
+.qso-analysis{display:flex;flex-direction:column}
+.qso-risk-totals{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:1px 0 18px;border-bottom:1px solid #eef0f3}
+.qso-risk{min-width:0;padding-left:20px;border-left:1px solid #eef0f3}
+.qso-risk:first-child{padding-left:0;border-left:0}
+.qso-risk>span{color:#6b7280;font-size:14px}
+.qso-risk>div{display:flex;align-items:baseline;gap:4px;margin-top:8px;white-space:nowrap}
+.qso-risk strong{color:#1f2937;font-size:26px;font-weight:600;line-height:1.15;font-variant-numeric:tabular-nums}
+.qso-risk>div>span,.qso-risk em{color:#6b7280;font-size:14px;font-style:normal}
+.qso-risk em{margin-left:8px}
+.qso-risk.is-normal strong{color:#1d8d73}.qso-risk.is-general strong{color:#d48806}.qso-risk.is-severe strong{color:#e15b64}
+.qso-insights{display:flex;flex:1;flex-direction:column;justify-content:center;padding:16px 0 8px;gap:18px}
+.qso-insight{display:grid;grid-template-columns:64px minmax(0,1fr);gap:14px;align-items:baseline}
+.qso-insight h4{margin:0;color:#6b7280;font-size:14px;font-weight:400;line-height:1.8;white-space:nowrap}
+.qso-insight p{margin:0;color:#374151;font-size:15px;line-height:1.8;overflow-wrap:anywhere}
+.qso-insight b{color:#1f2937;font-weight:600}
+.qso-recommend{padding-top:14px;border-top:1px dashed #e5e7eb}
+.qso-recommend h4{color:#2f7cf6}
+@media(min-width:1750px){.stats-dashboard .qso-score,.stats-dashboard .qso-analysis{padding:20px 22px}.qso-totals{grid-template-columns:190px minmax(0,1fr)}.qso-risk-totals{padding-bottom:20px}.qso-insights{padding-top:18px;gap:18px}}
+@media(min-width:1151px) and (max-width:1350px){.qso-totals{grid-template-columns:140px minmax(0,1fr);gap:16px}.qso-average strong{font-size:40px}.qso-risk{padding-left:14px}.qso-risk em{margin-left:3px}.qso-insight{gap:10px}}
+@media(max-width:1150px){.qso-insights{gap:18px}.qso-risk-totals{margin-bottom:0}}
+@media(max-width:760px){.stats-dashboard .qso-score,.stats-dashboard .qso-analysis{padding:16px}.qso-title{font-size:17px;margin-bottom:16px}.qso-totals{grid-template-columns:130px minmax(0,1fr);gap:16px}.qso-average strong{font-size:36px}.qso-risk{padding-left:12px}.qso-risk strong{font-size:24px}.qso-risk em{display:block;margin-left:0;font-size:13px}.qso-risk>div{flex-wrap:wrap}.qso-risk em{flex-basis:100%}.qso-insight{grid-template-columns:1fr;gap:4px}.qso-insight h4{font-weight:600}.qso-insights{gap:16px}.qso-insight p{font-size:15px}}
+
+
+@media(max-width:760px){.qso-totals{grid-template-columns:130px minmax(0,1fr);gap:16px}.qso-review{padding-left:16px}.qso-review strong{font-size:28px}.qso-chart-head{gap:8px}.qso-chart-switch button{padding:0 10px}.qso-columns{gap:9px}.qso-column-label{font-size:12px}.qso-column-value{font-size:13px}.qso-column-chart{padding-left:36px}.qso-column-grid{left:36px}}
+.qso-ability-bars{height:160px;display:flex;flex-direction:column;justify-content:center;gap:16px;padding:8px 0}
+.qso-ability-bar-row{display:grid;grid-template-columns:72px minmax(0,1fr) 100px;align-items:center;gap:12px;color:#374151;font-size:14px;line-height:22px}
+.qso-ability-bar-row>span{white-space:nowrap}
+.qso-ability-track{height:8px;overflow:hidden;border-radius:4px;background:#eef0f3}
+.qso-ability-track i{display:block;height:100%;border-radius:4px}
+.qso-ability-bar-row>b{text-align:right;font-size:14px;font-weight:500;white-space:nowrap;font-variant-numeric:tabular-nums}
+.qso-ability-bar-row>b>span{color:#6b7280;font-size:12px;font-weight:400}
+@media(max-width:760px){.qso-ability-bar-row{grid-template-columns:64px minmax(0,1fr) 94px;gap:8px}}
 
 </style>

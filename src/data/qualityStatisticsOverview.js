@@ -92,6 +92,8 @@ export function qualityScoreDistribution(rows) {
     ...bucket,
     count: rows.filter((row) => row.systemScore >= bucket.min && row.systemScore < bucket.max).length,
   }))
-  const peak = Math.max(1, ...buckets.map((bucket) => bucket.count))
-  return buckets.map((bucket) => ({ ...bucket, height: bucket.count / peak * 64 }))
+  return buckets.map((bucket) => ({
+    ...bucket,
+    width: rows.length ? bucket.count / rows.length * 100 : 0,
+  }))
 }
