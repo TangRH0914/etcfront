@@ -70,4 +70,7 @@ function alignRecordsToToday(records) {
   }))
 }
 
-export const inspectionRecords = alignRecordsToToday(sourceRecords)
+export const inspectionRecords = alignRecordsToToday(sourceRecords).map((record) => ({
+  ...record,
+  manualReviewRequired: record.score < 80,
+}))

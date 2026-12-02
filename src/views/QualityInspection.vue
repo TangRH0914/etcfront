@@ -1,23 +1,32 @@
 <script setup>
-import { computed, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
-import { inspectionRecords } from '@/data/inspectionRecords'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { getQualityInspectionDetail, queryScoringRules } from '@/api/qualityInspection'
+import { buildMockInspectionDetail, findMockInspectionRecord } from '@/data/qualityInspectionMock'
+import { qualityRules } from '@/data/qualityRulesStore'
 import rewindIcon from '@/assets/快退15s-copy.svg'
 import forwardIcon from '@/assets/快进15s-copy.svg'
-import { voiceScoreStandard } from '@/data/voiceScoreStandard'
 
 const route = useRoute()
-const record = computed(() => inspectionRecords.find((item) => item.id === route.params.id) || inspectionRecords[0])
-const duration = computed(() => record.value.duration)
-const current = ref(Math.min(18, record.value.duration))
+const router = useRouter()
+const useMockData = import.meta.env.VITE_QUALITY_INSPECTION_MOCK !== 'false'
+const record = ref(null)
+const loading = ref(false)
+const current = ref(0)
 const playing = ref(false)
 const volume = ref(72)
 const muted = ref(false)
-const audioName = computed(() => record.value.name)
-const recordedAt = computed(() => record.value.recordedAt)
-let volumeBeforeMute = 72
 const activeSheet = ref('analysis')
-let timer = 0
+const reviewOpen = ref(false)
+const scoreView = ref('system')
+const expandedNodes = ref({})
+const reviewDraft = ref([])
+const reviewRuleOptions = ref([])
+const reviewRulesLoading = ref(false)
+const fullScore = 100
+let volumeBeforeMute = 72
+let audioPlayer = null
 
 const sheets = [
   { id: 'analysis', label: '质检分析' },
@@ -25,136 +34,309 @@ const sheets = [
 ]
 
 const sheetIndex = computed(() => sheets.findIndex((item) => item.id === activeSheet.value))
+const duration = computed(() => Number(record.value?.durationSeconds) || 0)
+const audioName = computed(() => record.value?.fileName || '')
+const recordedAt = computed(() => record.value?.recordedAt || '')
+const audioUrl = computed(() => {
+  const value = record.value?.audioPath || ''
+  return /^(https?:\/\/|\/)/i.test(value) ? value : ''
+})
+const manualReviewRequired = computed(() => {
+  const value = Array.isArray(route.query.manualReviewRequired)
+    ? route.query.manualReviewRequired[0]
+    : route.query.manualReviewRequired
+  if (value === '1' || value === 'true') return true
+  if (value === '0' || value === 'false') return false
+  return record.value?.manualReviewRequired === true
+})
+const activeReviewDeductions = computed(() =>
+  reviewDraft.value.filter((item) => item.active && Number(item.deducted) > 0))
+const reviewDeductedTotal = computed(() =>
+  activeReviewDeductions.value.reduce((sum, item) => sum + (Number(item.deducted) || 0), 0))
+const reviewScore = computed(() => Math.max(0, fullScore - reviewDeductedTotal.value))
+const combinedScore = computed(() =>
+  reviewOpen.value ? Math.round(((systemScore.value ?? fullScore) + reviewScore.value) / 2) : systemScore.value)
+const reviewRuleGroups = computed(() => {
+  const groups = new Map()
+  reviewRuleOptions.value.forEach((rule) => {
+    const group = groups.get(rule.yjpfid) || {
+      id: rule.yjpfid,
+      name: rule.yjpfmc,
+      items: new Map(),
+    }
+    const item = group.items.get(rule.ejpfid) || {
+      id: rule.ejpfid,
+      name: rule.ejpfmc,
+      rules: [],
+    }
+    item.rules.push(rule)
+    group.items.set(rule.ejpfid, item)
+    groups.set(rule.yjpfid, group)
+  })
+  return [...groups.values()].map((group) => ({
+    ...group,
+    items: [...group.items.values()],
+  }))
+})
+const reviewCategories = computed(() =>
+  (record.value?.categories || []).map((category) => {
+    const cap = Number(category.cap) || 0
+    const deducted = activeReviewDeductions.value
+      .filter((item) => item.yjpfid === category.yjpfid)
+      .reduce((sum, item) => sum + (Number(item.deducted) || 0), 0)
+    const remaining = Math.max(0, cap - deducted)
+    return {
+      id: category.yjpfid,
+      name: category.yjpfmc,
+      cap,
+      remain: remaining,
+      percent: cap ? Math.round(remaining / cap * 100) : 0,
+    }
+  }))
 
 function goToSheet(index) {
   if (index < 0 || index >= sheets.length) return
   activeSheet.value = sheets[index].id
 }
 
-const messages = [
-  { role: 'agent', at: 2, text: '您好，这里是云南高速 ETC 客服，工号 1028，请问有什么可以帮您？' },
-  { role: 'customer', at: 11, text: '昨天晚上我在昆石高速出口被扣了两次费。' },
-  { role: 'agent', at: 18, text: '您先别着急，我帮您查一下通行记录。请说一下车牌号。' },
-  { role: 'customer', at: 26, text: '云A·D3921。' },
-  { role: 'agent', at: 34, text: '查到 11 月 17 日 21:06 有一笔通行扣费，金额 37 元。另一笔是相邻门架的重复记录。' },
-  { role: 'customer', at: 48, text: '那重复的这笔什么时候退？' },
-  { role: 'agent', at: 55, text: '重复扣费会在 3 个工作日内原路退回。今天先给您登记。' },
-  { role: 'customer', at: 68, text: '好的，谢谢。' },
-]
-
-const analysisFields = [
-  {
-    label: '用户问题',
-    value: '用户反馈在昆石高速出口出现重复扣费，咨询重复费用的退回处理。',
-  },
-  { label: '用户诉求', value: '核实重复扣费并办理退费' },
-  {
-    label: '坐席回复',
-    value: '已核对通行记录，说明重复扣费将于 3 个工作日内原路退回，并完成登记。',
-  },
-  { label: '处理意见', value: '建议跟进退款状态，并保留质检工单记录。' },
-]
-
-const fullScore = 100
-const matchedRuleStarts = [
-  { start: '5、首尾语不完整', reason: '来电人挂机，结束语未完成。' },
-  { start: '2、不能够感知/判断客户的情绪变化', reason: '已告知处理路径，但禁用未解除，来电人随后挂机。' },
-]
-
-const scoreCatalog = voiceScoreStandard.map((group, groupIndex) => ({
-  id: `g${groupIndex}`,
-  name: group.name,
-  items: group.items.map((item, itemIndex) => ({
-    id: `g${groupIndex}-i${itemIndex}`,
-    name: item.name,
-    rules: item.rules.map((rule, ruleIndex) => {
-      const score = rule.score === '' ? null : Number(rule.score)
-      const hit = matchedRuleStarts.find((entry) => rule.text.startsWith(entry.start))
-      return {
-        id: `g${groupIndex}-i${itemIndex}-r${ruleIndex}`,
-        text: rule.text,
-        score: Number.isFinite(score) ? score : null,
-        reason: hit?.reason || '',
-      }
-    }),
-  })),
-}))
-
-function menuName(name) {
-  return name.replace(/（.*?）/g, '').trim()
-}
-
-const allRules = scoreCatalog.flatMap((group) =>
-  group.items.flatMap((item) =>
-    item.rules
-      .filter((rule) => rule.score !== null)
-      .map((rule) => ({
-        ...rule,
-        groupId: group.id,
-        groupName: menuName(group.name),
-        itemId: item.id,
-        itemName: menuName(item.name),
-        standard: itemStandard(item.name),
-        path: `${menuName(group.name)} / ${menuName(item.name)}`,
-      })),
-  ),
-)
-const initialRuleIds = allRules.filter((rule) => rule.reason).map((rule) => rule.id)
-const systemRules = allRules.filter((rule) => initialRuleIds.includes(rule.id))
-
-function deductionRows(rules) {
-  const rows = new Map()
-  rules.forEach((rule) => {
-    const current = rows.get(rule.itemId) || {
-      id: rule.itemId,
-      name: rule.itemName,
-      typeName: rule.groupName,
-      standard: -Math.abs(rule.standard),
-      deducted: 0,
-      details: [],
-    }
-    current.deducted += rule.score
-    current.details.push(rule)
-    rows.set(rule.itemId, current)
-  })
-  return [...rows.values()]
-}
-
-const systemScoreRows = deductionRows(systemRules)
-
-function categoryCap(name) {
-  const matched = name.match(/（-(\d+)）/)
-  return matched ? Number(matched[1]) : 0
-}
-
-function itemStandard(name) {
-  const matched = name.match(/（(\d+)\s*分?）/)
-  return matched ? Number(matched[1]) : 0
-}
-
-function categoryProgress(rules) {
-  return scoreCatalog.map((group) => {
-    const cap = categoryCap(group.name)
-    const deducted = rules
-      .filter((rule) => rule.groupId === group.id)
-      .reduce((sum, rule) => sum + Math.abs(rule.score), 0)
-    const remain = Math.max(0, cap - deducted)
+const messages = computed(() => {
+  const transcript = record.value?.transcript || []
+  const speakerOrder = [...new Set(transcript.map((item) => item.speaker).filter(Boolean))]
+  return transcript.map((item) => {
+    const speakerIndex = Math.max(0, speakerOrder.indexOf(item.speaker))
+    const startMillis = Number(item.startMillis)
     return {
-      id: group.id,
-      name: menuName(group.name),
-      cap,
-      remain,
-      percent: cap ? Math.round((remain / cap) * 100) : 0,
+      id: item.segmentId,
+      role: speakerIndex % 2 === 0 ? 'agent' : 'customer',
+      speaker: item.speaker || '未知说话人',
+      at: Number.isFinite(startMillis) ? startMillis / 1000 : 0,
+      hasTime: Number.isFinite(startMillis),
+      text: item.text || '',
     }
+  })
+})
+
+const analysisFields = computed(() => {
+  const workOrders = record.value?.workOrders || []
+  if (!workOrders.length) {
+    return [
+      { label: '用户问题', value: '' },
+      { label: '用户诉求', value: '' },
+      { label: '坐席回复', value: '' },
+      { label: '处理意见', value: '' },
+    ]
+  }
+  return workOrders.flatMap((workOrder, index) => {
+    const suffix = workOrders.length > 1 ? `（${index + 1}）` : ''
+    return [
+      { label: `用户问题${suffix}`, value: workOrder.userProblem || '' },
+      { label: `用户诉求${suffix}`, value: workOrder.userDemand || '' },
+      { label: `坐席回复${suffix}`, value: workOrder.agentReply || '' },
+      { label: `处理意见${suffix}`, value: workOrder.handlingSuggestion || '' },
+    ]
+  })
+})
+
+const deductions = computed(() => record.value?.deductions || [])
+const systemScore = computed(() => {
+  if (!record.value) return null
+  return record.value.score ?? null
+})
+const totalDeducted = computed(() =>
+  deductions.value.reduce((sum, item) => sum + (Number(item.deducted) || 0), 0))
+const systemCategories = computed(() =>
+  (record.value?.categories || []).map((item) => ({
+    id: item.yjpfid,
+    name: item.yjpfmc,
+    cap: Number(item.cap) || 0,
+    deducted: Number(item.deducted) || 0,
+    remain: Number(item.remaining) || 0,
+    percent: item.cap ? Math.round((Number(item.remaining) || 0) / Number(item.cap) * 100) : 0,
+  })))
+const systemScoreRows = computed(() =>
+  deductions.value.map((item, index) => ({
+    id: `${item.sjpfid}-${index}`,
+    name: item.sjpfmc || item.sjpfid,
+    typeName: item.ejpfmc || item.yjpfmc || '',
+    standard: -Math.abs(Number(item.ruleCap) || Number(item.deducted) || 0),
+    deducted: -Math.abs(Number(item.deducted) || 0),
+    details: [{
+      id: `${item.sjpfid}-${index}-reason`,
+      text: item.reason || '暂无扣分原因',
+      score: -Math.abs(Number(item.deducted) || 0),
+    }],
+  })))
+const reviewScoreRows = computed(() =>
+  activeReviewDeductions.value.map((item) => ({
+    id: item.id,
+    name: item.sjpfmc || item.sjpfid,
+    typeName: item.ejpfmc || item.yjpfmc || '',
+    standard: -Math.abs(Number(item.ruleCap) || Number(item.deducted) || 0),
+    deducted: -Math.abs(Number(item.deducted) || 0),
+    reason: item.reason || '暂无扣分原因',
+  })))
+const analysisSummaryTitle = computed(() =>
+  deductions.value.length ? `发现 ${deductions.value.length} 项质检问题` : '未发现扣分项')
+const analysisSummaryText = computed(() => {
+  if (!deductions.value.length) return '系统已完成质检分析，没有可确认的扣分事项。'
+  return deductions.value
+    .slice(0, 3)
+    .map((item) => item.reason || item.sjpfmc)
+    .filter(Boolean)
+    .join('；')
+})
+
+const activeIndex = computed(() => {
+  let index = -1
+  messages.value.forEach((item, itemIndex) => {
+    if (item.hasTime && item.at <= current.value) index = itemIndex
+  })
+  return index
+})
+
+function clock(value) {
+  const whole = Math.max(0, Math.floor(Number(value) || 0))
+  const minutes = String(Math.floor(whole / 60)).padStart(2, '0')
+  const seconds = String(whole % 60).padStart(2, '0')
+  return `${minutes}:${seconds}`
+}
+
+function stopPlayback() {
+  playing.value = false
+  audioPlayer?.pause()
+}
+
+function ensureAudioPlayer() {
+  if (audioPlayer) return
+  audioPlayer = new Audio(audioUrl.value)
+  audioPlayer.preload = 'metadata'
+  audioPlayer.addEventListener('timeupdate', () => {
+    current.value = Number(audioPlayer.currentTime.toFixed(2))
+  })
+  audioPlayer.addEventListener('ended', stopPlayback)
+  audioPlayer.addEventListener('error', () => {
+    stopPlayback()
+    ElMessage.error('录音播放失败')
   })
 }
 
-const systemCategories = categoryProgress(systemRules)
-const manualRuleIds = ref([...initialRuleIds])
-const selectedRuleIds = ref([...initialRuleIds])
-const reviewOpen = ref(false)
-const scoreView = ref('system')
-const expandedNodes = ref({})
+async function togglePlayback() {
+  if (!audioUrl.value) {
+    ElMessage.warning('当前录音没有可播放地址')
+    return
+  }
+  if (playing.value) {
+    stopPlayback()
+    return
+  }
+  if (current.value >= duration.value) current.value = 0
+  ensureAudioPlayer()
+  audioPlayer.volume = volume.value / 100
+  audioPlayer.muted = muted.value
+  if (current.value > 0 && Number.isFinite(audioPlayer.duration)) {
+    audioPlayer.currentTime = current.value
+  }
+  try {
+    await audioPlayer.play()
+    playing.value = true
+  } catch {
+    ElMessage.error('录音播放失败')
+  }
+}
+
+function seek(event) {
+  current.value = Number(event.target.value)
+  if (audioPlayer && Number.isFinite(audioPlayer.duration)) {
+    audioPlayer.currentTime = current.value
+  }
+}
+
+function jump(seconds) {
+  current.value = Math.min(duration.value, Math.max(0, Number((current.value + seconds).toFixed(2))))
+  if (audioPlayer && Number.isFinite(audioPlayer.duration)) {
+    audioPlayer.currentTime = current.value
+  }
+}
+
+function skipToEnd() {
+  current.value = duration.value
+  stopPlayback()
+  if (audioPlayer && Number.isFinite(audioPlayer.duration)) {
+    audioPlayer.currentTime = duration.value
+  }
+}
+
+function setVolume(event) {
+  const next = Number(event.target.value)
+  volume.value = next
+  muted.value = next === 0
+  if (next > 0) volumeBeforeMute = next
+  if (audioPlayer) {
+    audioPlayer.volume = next / 100
+    audioPlayer.muted = muted.value
+  }
+}
+
+function toggleMute() {
+  if (muted.value || volume.value === 0) {
+    volume.value = volumeBeforeMute || 72
+    muted.value = false
+    if (audioPlayer) {
+      audioPlayer.volume = volume.value / 100
+      audioPlayer.muted = false
+    }
+    return
+  }
+  volumeBeforeMute = volume.value
+  muted.value = true
+  if (audioPlayer) audioPlayer.muted = true
+}
+
+function localReviewRules() {
+  return qualityRules.levels.flatMap((level) => qualityRules.items
+    .filter((item) => item.levelId === level.id)
+    .flatMap((item) => qualityRules.voiceRules
+      .filter((rule) => rule.itemId === item.id)
+      .map((rule) => ({
+        sjpfid: `voice-${rule.id}`,
+        sjpfmc: rule.text,
+        yjpfid: record.value?.categories?.find((category) => category.yjpfmc === level.name)?.yjpfid || level.id,
+        yjpfmc: level.name,
+        ejpfid: item.id,
+        ejpfmc: item.name,
+        ruleCap: Number(item.cap) || Math.abs(Number(rule.score)) || 0,
+        deducted: Math.abs(Number(rule.score)) || 0,
+      }))))
+}
+
+function serverReviewRules(tree) {
+  return (tree || []).flatMap((first) => (first.items || []).flatMap((second) =>
+    (second.rules || []).map((rule) => ({
+      sjpfid: rule.sjpfid,
+      sjpfmc: rule.sjpfmc,
+      yjpfid: first.yjpfid,
+      yjpfmc: first.yjpfmc,
+      ejpfid: second.ejpfid,
+      ejpfmc: second.ejpfmc,
+      ruleCap: Number(rule.cap) || 0,
+      deducted: Number(rule.cap) || 0,
+    }))))
+}
+
+async function loadReviewRules() {
+  if (reviewRuleOptions.value.length) return
+  reviewRulesLoading.value = true
+  try {
+    reviewRuleOptions.value = useMockData
+      ? localReviewRules()
+      : serverReviewRules(await queryScoringRules())
+  } catch (error) {
+    reviewRuleOptions.value = localReviewRules()
+    ElMessage.warning(error.message || '评分规则加载失败')
+  } finally {
+    reviewRulesLoading.value = false
+  }
+}
 
 function isOpen(id) {
   return Boolean(expandedNodes.value[id])
@@ -163,126 +345,85 @@ function isOpen(id) {
 function toggleNode(id) {
   expandedNodes.value = { ...expandedNodes.value, [id]: !expandedNodes.value[id] }
 }
-const manualRules = computed(() => allRules.filter((rule) => manualRuleIds.value.includes(rule.id)))
-const manualScoreRows = computed(() => deductionRows(manualRules.value))
-const manualCategories = computed(() => categoryProgress(manualRules.value))
-const systemScore = computed(() => fullScore + systemRules.reduce((sum, rule) => sum + rule.score, 0))
-const manualScore = computed(() => fullScore + manualRules.value.reduce((sum, rule) => sum + rule.score, 0))
-const displayedManualScore = computed(() => reviewOpen.value ? manualScore.value : 100)
-const combinedScore = computed(() => reviewOpen.value
-  ? Math.round((systemScore.value + manualScore.value) / 2)
-  : systemScore.value)
-const currentScore = computed(() => scoreView.value === 'system' ? systemScore.value : manualScore.value)
-const currentRuleCount = computed(() => scoreView.value === 'system' ? systemRules.length : manualRules.value.length)
-const scoreGrade = computed(() => {
-  if (currentScore.value >= 90) return '服务表现良好'
-  if (currentScore.value >= 80) return '需要关注'
-  return '存在服务风险'
-})
-function isRuleSelected(id) {
-  return selectedRuleIds.value.includes(id)
-}
-
-function syncManualRules(ids) {
-  selectedRuleIds.value = ids
-  manualRuleIds.value = [...ids]
-}
-
-function toggleRule(id) {
-  syncManualRules(isRuleSelected(id)
-    ? selectedRuleIds.value.filter((item) => item !== id)
-    : [...selectedRuleIds.value, id])
-}
-
-function removeManualRow(row) {
-  const removeIds = new Set(row.details.map((item) => item.id))
-  syncManualRules(selectedRuleIds.value.filter((id) => !removeIds.has(id)))
-}
 
 function openManualReview() {
+  if (!manualReviewRequired.value) return
+  reviewDraft.value = (record.value?.deductions || []).map((item, index) => ({
+    ...item,
+    id: `${item.sjpfid || 'rule'}-${index}`,
+    beforeDeducted: Math.abs(Number(item.deducted) || 0),
+    beforeReason: item.reason || '',
+    deducted: Math.abs(Number(item.deducted) || 0),
+    active: true,
+  }))
   reviewOpen.value = true
   scoreView.value = 'manual'
+  loadReviewRules()
 }
 
-const activeIndex = computed(() => {
-  let index = 0
-  messages.forEach((item, itemIndex) => {
-    if (item.at <= current.value) index = itemIndex
+function isRuleSelected(rule) {
+  return reviewDraft.value.some((item) => item.sjpfid === rule.sjpfid && item.active)
+}
+
+function toggleReviewRule(rule) {
+  const existing = reviewDraft.value.find((item) => item.sjpfid === rule.sjpfid)
+  if (existing) {
+    existing.active = !existing.active
+    return
+  }
+  reviewDraft.value.push({
+    ...rule,
+    id: `${rule.sjpfid}-${Date.now()}`,
+    reason: rule.sjpfmc,
+    active: true,
   })
-  return index
-})
-
-function clock(value) {
-  const whole = Math.max(0, Math.floor(value))
-  const minutes = String(Math.floor(whole / 60)).padStart(2, '0')
-  const seconds = String(whole % 60).padStart(2, '0')
-  return `${minutes}:${seconds}`
 }
 
-function stopPlayback() {
-  playing.value = false
-  window.clearInterval(timer)
+function removeReviewRule(row) {
+  const existing = reviewDraft.value.find((item) => item.id === row.id)
+  if (existing) existing.active = false
 }
 
-function togglePlayback() {
-  if (playing.value) {
-    stopPlayback()
-    return
-  }
-  if (current.value >= duration.value) current.value = 0
-  playing.value = true
-  timer = window.setInterval(() => {
-    const next = current.value + 0.25
-    if (next >= duration.value) {
-      current.value = duration.value
-      stopPlayback()
-      return
+async function loadDetail() {
+  stopPlayback()
+  audioPlayer = null
+  loading.value = true
+  try {
+    const routeId = String(route.params.id)
+    if (useMockData) {
+      const mockRecord = findMockInspectionRecord(routeId)
+      if (!mockRecord) throw new Error('未找到质检记录')
+      record.value = buildMockInspectionDetail(mockRecord)
+    } else {
+      const id = Number(routeId)
+      if (!Number.isFinite(id)) throw new Error('录音ID不正确')
+      record.value = await getQualityInspectionDetail(id)
     }
-    current.value = Number(next.toFixed(2))
-  }, 250)
-}
-
-function seek(event) {
-  current.value = Number(event.target.value)
-}
-
-function jump(seconds) {
-  current.value = Math.min(duration.value, Math.max(0, Number((current.value + seconds).toFixed(2))))
-}
-
-function skipToEnd() {
-  current.value = duration.value
-  stopPlayback()
-}
-
-function setVolume(event) {
-  const next = Number(event.target.value)
-  volume.value = next
-  muted.value = next === 0
-  if (next > 0) volumeBeforeMute = next
-}
-
-function toggleMute() {
-  if (muted.value || volume.value === 0) {
-    volume.value = volumeBeforeMute || 72
-    muted.value = false
-    return
+    reviewOpen.value = false
+    scoreView.value = 'system'
+    current.value = 0
+  } catch (error) {
+    record.value = null
+    ElMessage.error(error.message)
+    if (error.status === 404) {
+      router.replace('/quality-inspection')
+    }
+  } finally {
+    loading.value = false
   }
-  volumeBeforeMute = volume.value
-  muted.value = true
 }
 
-watch(() => record.value.id, () => {
-  stopPlayback()
-  current.value = Math.min(18, duration.value)
-})
+watch(() => route.params.id, loadDetail)
 
-onUnmounted(stopPlayback)
+onMounted(loadDetail)
+onUnmounted(() => {
+  stopPlayback()
+})
 </script>
 
 <template>
-  <section class="qi-page">
-    <div class="qi-workspace">
+  <section v-loading="loading" class="qi-page">
+    <div v-if="record" class="qi-workspace">
       <section class="qi-main" aria-label="录音与转写">
         <div class="qi-audio">
           <div class="qi-audio-head">
@@ -356,13 +497,14 @@ onUnmounted(stopPlayback)
         </div>
 
         <div class="qi-dialog" aria-label="转写文本">
+          <p v-if="!messages.length" class="qi-empty">暂无转写文本</p>
           <article
             v-for="(item, index) in messages"
-            :key="item.at"
+            :key="item.id"
             class="qi-message"
             :class="[item.role, { 'is-active': index === activeIndex }]"
           >
-            <div class="qi-meta"><span>{{ item.role === 'agent' ? '坐席' : '客户' }}</span><time>{{ clock(item.at) }}</time></div>
+            <div class="qi-meta"><span>{{ item.speaker }}</span><time v-if="item.hasTime">{{ clock(item.at) }}</time></div>
             <p>{{ item.text }}</p>
           </article>
         </div>
@@ -373,7 +515,7 @@ onUnmounted(stopPlayback)
           <div>
             <strong>{{ activeSheet === 'analysis' ? '质检分析' : '质检得分' }}</strong>
           </div>
-          <span class="qi-result-status"><i></i>已完成</span>
+          <span class="qi-result-status" :class="{ 'is-pending': record.analysisStatus !== '已完成' }"><i></i>{{ record.analysisStatus }}</span>
         </div>
         <nav class="qi-pager" aria-label="质检分页">
           <button
@@ -390,15 +532,15 @@ onUnmounted(stopPlayback)
 
         <div v-if="activeSheet === 'analysis'" class="qi-sheet qi-analysis-sheet" role="tabpanel">
           <div class="qi-kpi-grid">
-            <div class="qi-kpi"><span>风险等级</span><strong class="is-warning">中风险</strong><small>需要复核</small></div>
-            <div class="qi-kpi"><span>命中规则</span><strong>2</strong><small>已识别</small></div>
+            <div class="qi-kpi"><span>风险等级</span><strong class="is-warning">{{ record.riskLevelName }}</strong><small>服务与业务综合评价</small></div>
+            <div class="qi-kpi"><span>命中规则</span><strong>{{ deductions.length }}</strong><small>已识别</small></div>
           </div>
           <div class="qi-section-title"><span>分析结论</span><em>AI 识别</em></div>
           <div class="qi-analysis-summary">
             <div class="qi-summary-icon">!</div>
-            <div><strong>发现 2 项服务风险</strong><p>建议重点复核首尾语完整性和客户情绪感知。</p></div>
+            <div><strong>{{ analysisSummaryTitle }}</strong><p>{{ analysisSummaryText }}</p></div>
           </div>
-          <div class="qi-section-title"><span>通话要点</span><em>4 项</em></div>
+          <div class="qi-section-title"><span>通话要点</span><em>{{ record.workOrders?.length || 0 }} 条工单</em></div>
           <dl class="qi-fields">
             <div v-for="field in analysisFields" :key="field.label">
               <dt>{{ field.label }}</dt>
@@ -409,23 +551,32 @@ onUnmounted(stopPlayback)
 
         <div v-else-if="activeSheet === 'score'" class="qi-sheet qi-score-sheet" role="tabpanel">
           <div class="qi-score-hero qi-score-summary">
-            <div class="qi-score-stat"><span>系统得分</span><strong>{{ systemScore }}<small>分</small></strong></div>
-            <div class="qi-score-stat"><span>人工得分</span><strong>{{ reviewOpen ? displayedManualScore : '-' }}<small v-if="reviewOpen">分</small></strong></div>
-            <div class="qi-score-stat is-combined"><span>综合得分</span><strong>{{ combinedScore }}<small>分</small></strong></div>
+            <div class="qi-score-stat"><span>系统得分</span><strong>{{ systemScore ?? '-' }}<small v-if="systemScore !== null">分</small></strong></div>
+            <div class="qi-score-stat"><span>人工得分</span><strong>{{ reviewOpen ? reviewScore : '-' }}<small v-if="reviewOpen">分</small></strong></div>
+            <div class="qi-score-stat is-combined"><span>综合得分</span><strong>{{ combinedScore ?? '-' }}<small v-if="combinedScore !== null">分</small></strong></div>
           </div>
           <div class="qi-score-switch">
             <button type="button" :class="{ 'is-active': scoreView === 'system' }" @click="scoreView = 'system'">查看系统得分</button>
             <button v-if="reviewOpen" type="button" :class="{ 'is-active': scoreView === 'manual' }" @click="scoreView = 'manual'">查看人工得分</button>
-            <button v-else type="button" class="is-action" @click="openManualReview">进入人工复核</button>
+            <button
+              v-else
+              type="button"
+              class="is-action"
+              :disabled="!manualReviewRequired"
+              @click="openManualReview"
+            >
+              进入人工复核
+            </button>
           </div>
           <template v-if="scoreView === 'system'">
             <div class="qi-section-title"><span>系统扣分</span></div>
-            <ul class="qi-category-bars" aria-label="一级目录">
+            <ul v-if="systemCategories.length" class="qi-category-bars" aria-label="一级目录">
               <li v-for="category in systemCategories" :key="category.id">
                 <div class="qi-category-meta"><span>{{ category.name }}</span><b>{{ category.remain }}/{{ category.cap }}</b></div>
                 <div class="qi-category-track"><i :style="{ width: `${category.percent}%` }"></i></div>
               </li>
             </ul>
+            <p v-else class="qi-empty">暂无分类信息</p>
             <div class="qi-section-title"><span>扣分明细</span><em>{{ systemScoreRows.length }} 项</em></div>
             <p v-if="!systemScoreRows.length" class="qi-empty">暂无扣分细则</p>
             <div v-else class="qi-score-table-wrap">
@@ -467,18 +618,51 @@ onUnmounted(stopPlayback)
           </template>
           <section v-else class="qi-review" aria-label="人工复核">
             <div class="qi-section-title"><span>人工扣分</span></div>
-            <ul class="qi-category-bars" aria-label="一级目录">
-              <li v-for="category in manualCategories" :key="category.id"><div class="qi-category-meta"><span>{{ category.name }}</span><b>{{ category.remain }}/{{ category.cap }}</b></div><div class="qi-category-track"><i :style="{ width: `${category.percent}%` }"></i></div></li>
+            <ul v-if="reviewCategories.length" class="qi-category-bars" aria-label="一级目录">
+              <li v-for="category in reviewCategories" :key="category.id">
+                <div class="qi-category-meta"><span>{{ category.name }}</span><b>{{ category.remain }}/{{ category.cap }}</b></div>
+                <div class="qi-category-track"><i :style="{ width: `${category.percent}%` }"></i></div>
+              </li>
             </ul>
+            <p v-else class="qi-empty">暂无分类信息</p>
             <div class="qi-section-title qi-section-title-actions">
               <span>扣分明细</span>
-              <em>{{ manualScoreRows.length }} 项</em>
+              <em>{{ reviewScoreRows.length }} 项</em>
               <el-popover placement="bottom-end" :width="320" trigger="click" popper-class="qi-rule-picker">
                 <template #reference>
                   <button type="button" class="qi-rule-add">新增规则</button>
                 </template>
                 <div class="qi-tree is-popover" role="tree">
-                  <div v-for="group in scoreCatalog" :key="group.id" class="qi-tree-branch" role="treeitem" :aria-expanded="isOpen(group.id)"><button type="button" class="qi-tree-label" @click="toggleNode(group.id)"><i class="qi-tree-caret" :class="{ 'is-open': isOpen(group.id) }"></i><span>{{ group.name }}</span></button><div v-if="isOpen(group.id)" class="qi-tree-children" role="group"><div v-for="item in group.items" :key="item.id" role="treeitem" :aria-expanded="isOpen(item.id)"><button type="button" class="qi-tree-label is-second" @click="toggleNode(item.id)"><i class="qi-tree-caret" :class="{ 'is-open': isOpen(item.id) }"></i><span>{{ item.name }}</span></button><div v-if="isOpen(item.id)" class="qi-tree-leaves" role="group"><button v-for="rule in item.rules" :key="rule.id" type="button" class="qi-tree-rule" :class="{ 'is-on': isRuleSelected(rule.id), 'is-plain': rule.score === null }" :disabled="rule.score === null" :aria-pressed="rule.score === null ? undefined : isRuleSelected(rule.id)" @click="toggleRule(rule.id)"><i class="qi-mark" :class="{ 'is-on': isRuleSelected(rule.id) }" aria-hidden="true"></i><span>{{ rule.text }}</span><b v-if="rule.score !== null">{{ rule.score }}</b></button></div></div></div></div>
+                  <p v-if="reviewRulesLoading" class="qi-empty">规则加载中</p>
+                  <div v-for="group in reviewRuleGroups" :key="group.id" class="qi-tree-branch" role="treeitem" :aria-expanded="isOpen(group.id)">
+                    <button type="button" class="qi-tree-label" @click="toggleNode(group.id)">
+                      <i class="qi-tree-caret" :class="{ 'is-open': isOpen(group.id) }"></i>
+                      <span>{{ group.name }}</span>
+                    </button>
+                    <div v-if="isOpen(group.id)" role="group">
+                      <div v-for="item in group.items" :key="item.id" role="treeitem" :aria-expanded="isOpen(item.id)">
+                        <button type="button" class="qi-tree-label is-second" @click="toggleNode(item.id)">
+                          <i class="qi-tree-caret" :class="{ 'is-open': isOpen(item.id) }"></i>
+                          <span>{{ item.name }}</span>
+                        </button>
+                        <div v-if="isOpen(item.id)" role="group">
+                          <button
+                            v-for="rule in item.rules"
+                            :key="rule.sjpfid"
+                            type="button"
+                            class="qi-tree-rule"
+                            :class="{ 'is-on': isRuleSelected(rule) }"
+                            :aria-pressed="isRuleSelected(rule)"
+                            @click="toggleReviewRule(rule)"
+                          >
+                            <i class="qi-mark" :class="{ 'is-on': isRuleSelected(rule) }" aria-hidden="true"></i>
+                            <span>{{ rule.sjpfmc }}</span>
+                            <b>{{ -Math.abs(Number(rule.deducted) || 0) }}</b>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </el-popover>
             </div>
@@ -495,10 +679,10 @@ onUnmounted(stopPlayback)
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-if="!manualScoreRows.length">
+                  <tr v-if="!reviewScoreRows.length">
                     <td colspan="6" class="is-empty">暂无扣分细则</td>
                   </tr>
-                  <tr v-for="row in manualScoreRows" :key="row.id">
+                  <tr v-for="row in reviewScoreRows" :key="row.id">
                     <td class="is-name">{{ row.name }}</td>
                     <td><span class="qi-rule-type">{{ row.typeName }}</span></td>
                     <td class="is-standard">{{ row.standard }}</td>
@@ -510,16 +694,11 @@ onUnmounted(stopPlayback)
                             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.25" /><path d="M12 11v5M12 8h.01" /></svg>
                           </button>
                         </template>
-                        <ul class="qi-rule-pop">
-                          <li v-for="detail in row.details" :key="detail.id">
-                            <p>{{ detail.text }}</p>
-                            <b>{{ detail.score }}</b>
-                          </li>
-                        </ul>
+                        <p class="qi-rule-pop-text">{{ row.reason }}</p>
                       </el-popover>
                     </td>
                     <td>
-                      <button type="button" class="qi-rule-remove" aria-label="删除规则" @click="removeManualRow(row)">
+                      <button type="button" class="qi-rule-remove" aria-label="删除规则" @click="removeReviewRule(row)">
                         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 7h12M9 7V5h6v2M8 7l1 12h6l1-12" /></svg>
                       </button>
                     </td>
@@ -531,6 +710,7 @@ onUnmounted(stopPlayback)
         </div>
       </aside>
     </div>
+    <div v-else-if="!loading" class="qi-empty-page">未找到质检记录</div>
   </section>
 </template>
 
@@ -546,6 +726,15 @@ onUnmounted(stopPlayback)
   background: #fff;
   box-shadow: 0 1px 2px rgba(31, 45, 61, 0.04);
   overflow: hidden;
+}
+
+.qi-empty-page {
+  display: grid;
+  flex: 1;
+  min-height: 280px;
+  place-items: center;
+  color: #9aa3af;
+  font-size: 14px;
 }
 
 .qi-workspace {
@@ -1313,6 +1502,16 @@ button.qi-total {
   background: #37b17c;
 }
 
+.qi-result-status.is-pending {
+  border-color: #f2dfb8;
+  color: #a56a12;
+  background: #fff8e8;
+}
+
+.qi-result-status.is-pending i {
+  background: #d9902f;
+}
+
 .qi-pager {
   gap: 4px;
   margin: 0 16px;
@@ -1528,6 +1727,15 @@ button.qi-total {
 .qi-score-switch button b { margin-left: 3px; font-weight: 700; }
 .qi-score-switch button.is-active { color: #2f6edb; background: #fff; box-shadow: 0 1px 4px rgba(49, 84, 134, .12); }
 .qi-score-switch button.is-action { color: #2f6edb; background: #e5f0ff; }
+.qi-score-switch button.is-action:disabled {
+  color: #9aa3af;
+  background: #eef1f5;
+  cursor: not-allowed;
+}
+.qi-score-switch button.is-action:disabled:hover {
+  color: #9aa3af;
+  background: #eef1f5;
+}
 .qi-score-switch button { font-size: 11px; }
 .qi-score-sheet .qi-section-title { margin-top: 17px; }
 .qi-score-sheet .qi-category-bars { margin-bottom: 4px; padding: 11px 12px; border-color: #e8edf3; }
@@ -1717,6 +1925,18 @@ button.qi-total {
 }
 
 @media (max-width: 560px) {
+  .qi-audio-head {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .qi-audio-info {
+    width: 100%;
+  }
+  .qi-volume {
+    width: 100%;
+    flex: none;
+    margin-left: 0;
+  }
   .qi-side-header { padding-left: 14px; padding-right: 14px; }
   .qi-pager { margin-left: 12px; margin-right: 12px; }
   .qi-sheet { padding-left: 14px; padding-right: 14px; }
@@ -1743,9 +1963,15 @@ button.qi-total {
     border-right: 0;
   }
 
-  .qi-dialog,
+  .qi-dialog {
+    flex: 0 0 auto;
+    min-height: 0;
+    overflow: visible;
+  }
+
   .qi-sheet {
-    min-height: 320px;
+    flex: 0 0 auto;
+    min-height: 0;
   }
 }
 
@@ -1792,5 +2018,12 @@ button.qi-total {
   color: #dc2626;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+.qi-rule-pop-text {
+  margin: 0;
+  color: #374151;
+  font-size: 12px;
+  line-height: 1.6;
 }
 </style>
